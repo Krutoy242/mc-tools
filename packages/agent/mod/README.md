@@ -42,7 +42,8 @@ pnpm reducer restart --only "cleanroom-relauncher" "Fugue" "CraftTweaker2" "ZenU
 pnpm reducer ready --wait
 ```
 
-ProbeZS stays: it provides world auto-join + `pnpm mc-cmd`. Worlds written by
+ProbeZS stays for `pnpm mc-cmd`; world auto-join is owned by this mod (socket
+`join` or a one-shot 5 s menu countdown reading `e2ee-world.txt`). Worlds written by
 the full pack stall a reduced set at the missing-registry-entries prompt —
 test on a throwaway copy (`E2EE_FORCE_WORLD`), never on the real save.
 
@@ -77,7 +78,7 @@ test on a throwaway copy (`E2EE_FORCE_WORLD`), never on the real save.
 | `{"cmd":"stackname","slot":0}` | player-inv slot display name: `id,name,n` |
 | `{"cmd":"cmd","text":"/time query daytime"}` | server command on integrated-server thread (`ok` = vanilla success count > 0, `success`, captured `output`). Runs as console/op (server sender, world 0, player pos) — deliberately NOT the player's command: `@p` etc. resolve console-style |
 | `{"cmd":"state"}` | one-tick snapshot: `pos{x,y,z,yaw,pitch,health}` + `screen` + `inv` |
-| `{"cmd":"join","world":"TEST_EMPTY"}` | load world now on client thread; idempotent (`state`: `joining`/`already-loaded`/`failed`), `world` echoed back |
+| `{"cmd":"join","world":"TEST_EMPTY"}` | load world now on client thread; idempotent (`state`: `pending`/`joining`/`already-loaded`/`failed`), `world` echoed back. Empty `world` = the world armed by the boot countdown, else the boot chain below |
 
-World source order: explicit `join` arg → `<gameDir>/e2ee-world.txt` (reducer writes it before every launch, mod consumes it after a successful join) → `E2EE_FORCE_WORLD` env. `-De2ee.world` JVM property is DEPRECATED (Prism never delivers it) and will be removed.
+World source order: explicit `join` arg → `-De2ee.world` (DEPRECATED: Prism never delivers it) → `E2EE_FORCE_WORLD` env → `<gameDir>/e2ee-world.txt` (reducer writes it before every launch, mod consumes it after a successful join). A save that does not exist on disk is refused, never silently created.
 | `{"cmd":"nopause"}` | disable pause-on-focus-loss (the F3+P flag) for headless tests |

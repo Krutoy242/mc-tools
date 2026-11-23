@@ -1150,15 +1150,18 @@ final class Actions {
     }
 
     // Explicit world join over the socket: loads world now on the client
-    // thread (idempotent: already-loaded/joining answer ok, no relaunch).
-    // Empty text = resolve via the same chain as boot (file/env/prop).
+    // thread (idempotent: already-loaded/joining/pending answer ok, no
+    // relaunch). Empty text = the world the boot countdown is about to
+    // join, else the same chain as boot (file/env/prop) so an early
+    // caller cannot hijack the reducer-selected world.
     // Reply carries the folder used plus the join state machine state.
     static JsonObject join(final String text) throws Exception {
         return Mc.sync(new Callable<JsonObject>() {
             @Override
             public JsonObject call() throws Exception {
+                String pending = AutoJoin.pendingWorld();
                 String folder = text != null && !text.trim().isEmpty()
-                    ? text.trim() : AutoJoin.joinFolder();
+                    ? text.trim() : pending != null ? pending : AutoJoin.joinFolder();
                 if (folder == null) {
                     return SocketServer.err("no world");
                 }
