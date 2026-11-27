@@ -225,12 +225,12 @@ public class SocketServer {
         m.put("cursorstate", req -> Actions.cursorstate());
         m.put("cursorslot", req -> Actions.cursorslot());
         m.put("winv", req -> Actions.winv());
-        m.put("shot", req -> Actions.shot());
+        m.put("shot", req -> Actions.shot(rb(req, "temp")));
         m.put("regdump", req -> Actions.regdump());
         m.put("stackname", req -> Actions.stackname(
             (int) rn(req, "slot")));
         m.put("cmd", req -> Actions.cmd(rs(req, "text")));
-        m.put("state", req -> Actions.state());
+        m.put("state", req -> Actions.state(!req.has("shot") || rb(req, "shot")));
         m.put("join", req -> Actions.join(rs(req, "world")));
         return java.util.Collections.unmodifiableMap(m);
     }
@@ -242,9 +242,31 @@ public class SocketServer {
         if (h == null) {
             return GSON.toJson(err("unknown cmd"));
         }
+        long t0 = System.nanoTime();
         try {
-            return GSON.toJson(h.run(req));
+            JsonElement res = h.run(req);
+            long ms = (System.nanoTime() - t0) / 1_000_000L;
+            boolean okRes = res != null && res.isJsonObject()
+                && (!res.getAsJsonObject().has("ok") || res.getAsJsonObject().get("ok").getAsBoolean());
+            if (!"ping".equals(cmd) || !okRes) {
+                JsonObject entry = new JsonObject();
+                entry.addProperty("cmd", cmd);
+                entry.addProperty("ok", okRes);
+                entry.addProperty("ms", ms);
+                if (!okRes && res != null && res.isJsonObject() && res.getAsJsonObject().has("err")) {
+                    entry.add("err", res.getAsJsonObject().get("err"));
+                }
+                AgentLog.log("socket", entry);
+            }
+            return GSON.toJson(res);
         } catch (IllegalArgumentException e) {
+            long ms = (System.nanoTime() - t0) / 1_000_000L;
+            JsonObject entry = new JsonObject();
+            entry.addProperty("cmd", cmd);
+            entry.addProperty("ok", false);
+            entry.addProperty("ms", ms);
+            entry.addProperty("err", e.getMessage());
+            AgentLog.log("socket", entry);
             return GSON.toJson(err(e.getMessage()));
         }
     }

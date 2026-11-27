@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'pathe'
 import { describe, expect, it } from 'vitest'
-import { lastFatal, probeReadyNow, scanLogErrors, stallHint, waitUntilReady } from '../src/launcher/monitor.js'
+import { extractMissingIds, hasReadyAfterDisconnect, lastFatal, probeReadyNow, queryAgentState, scanLogErrors, sliceCurrentAttempt, stallHint, waitUntilReady } from '../src/launcher/monitor.js'
 
 function mkMc(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), 'reducer-mon-'))
@@ -168,5 +168,244 @@ describe('stall reporting (a frozen boot must not read as progress)', () => {
     const dir = mkMc({ 'logs/debug.log': '[22:06:14] [main/INFO] [FML]: Processing ObjectHolder annotations\n' })
     const v = await probeReadyNow(dir, {}, fakeLauncher(1))
     expect(v.reason).toBe('still loading (no FML-loaded line yet)')
+  })
+
+  it('detects real missing registry IDs (Found a missing id / Unidentified mapping) and ignores open port', async () => {
+    const log = [
+      '[14:55:05] [Client thread/INFO] [FML]: Forge Mod Loader has successfully loaded 491 mods',
+      '[14:55:17] [Server thread/INFO] [FML]: Registry Block: Found a missing id from the world villagenames:lunaringoldbrick',
+      '[14:55:17] [Server thread/ERROR] [FML]: Unidentified mapping from registry minecraft:blocks',
+      '[14:55:17] [Server thread/ERROR] [FML]:     requious:adv_bee_analyzer: 6244',
+    ].join('\n')
+    const dir = mkMc({ 'logs/debug.log': log })
+    const old = new Date(Date.now() - 120_000)
+    utimesSync(join(dir, 'logs/debug.log'), old, old)
+    const { createServer } = await import('node:net')
+    const server = createServer()
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    try {
+      const v = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(v.ready).toBe(false)
+      expect(v.reason).toContain('villagenames:lunaringoldbrick')
+      expect(v.reason).toContain('requious:adv_bee_analyzer')
+    }
+    finally {
+      server.close()
+    }
+  })
+
+  it('extractMissingIds collects both FML formats without duplicates', () => {
+    const ids = extractMissingIds([
+      'Registry Block: Found a missing id from the world villagenames:lunaringoldbrick',
+      '[14:55:17] [Server thread/ERROR] [FML]: Unidentified mapping from registry minecraft:items',
+      '[14:55:17] [Server thread/ERROR] [FML]:     requious:adv_bee_analyzer: 6244',
+      '[14:55:17] [Server thread/ERROR] [FML]:     villagenames:lunaringoldbrick: 6001',
+    ].join('\n'))
+    expect(ids).toEqual(['villagenames:lunaringoldbrick', 'requious:adv_bee_analyzer'])
+  })
+
+  it('hasReadyAfterDisconnect invalidates joined the game after ServerStopping / GuiDisconnected / lost connection', () => {
+    const disconnectedLog = [
+      '[14:28:32] [Server thread/INFO] [MinecraftServer]: Krutoy242 joined the game',
+      '[14:28:48] [Server thread/INFO] [NetHandlerPlayServer]: Krutoy242 lost connection: Timed out',
+      '[14:29:16] [Client thread/DEBUG] [mousetweaks]: You have just opened GuiDisconnected.',
+    ].join('\n')
+    expect(hasReadyAfterDisconnect(disconnectedLog, /joined the game/)).toBe(false)
+
+    const rejoinedLog = [
+      disconnectedLog,
+      '[14:35:00] [Server thread/INFO] [MinecraftServer]: Krutoy242 joined the game',
+    ].join('\n')
+    expect(hasReadyAfterDisconnect(rejoinedLog, /joined the game/)).toBe(true)
+  })
+
+  it('extractMissingIds ignores unrelated indented ns:id: <num> lines outside Unidentified mapping', () => {
+    const ids = extractMissingIds([
+      '[14:55:00] [main/DEBUG] [SomeMod]: biome counts:',
+      '    minecraft:plains: 42',
+      '[14:55:17] [Server thread/ERROR] [FML]: Unidentified mapping from registry minecraft:blocks',
+      '[14:55:17] [Server thread/ERROR] [FML]:     requious:adv_bee_analyzer: 6244',
+      '[14:55:17] [Server thread/INFO] [FML]: done',
+      '    unrelated:entry: 99',
+    ].join('\n'))
+    expect(ids).toEqual(['requious:adv_bee_analyzer'])
+  })
+
+  it('detects missing registry IDs between 8s and 45s instead of falsely returning FML_LOADED ready', async () => {
+    const log = [
+      '[14:55:05] [Client thread/INFO] [FML]: Forge Mod Loader has successfully loaded 491 mods',
+      '[14:55:17] [Server thread/INFO] [FML]: Registry Block: Found a missing id from the world villagenames:lunaringoldbrick',
+    ].join('\n')
+    const dir = mkdtempSync(join(tmpdir(), 'reducer-mon-8s-'))
+    mkdirSync(join(dir, 'logs'), { recursive: true })
+    writeFileSync(join(dir, 'logs/debug.log'), log)
+    const old12s = new Date(Date.now() - 12_000)
+    utimesSync(join(dir, 'logs/debug.log'), old12s, old12s)
+
+    const v = await probeReadyNow(dir, { pattern: /joined the game/i }, fakeLauncher(1))
+    expect(v.ready).toBe(false)
+    expect(v.stalled).toBe(true)
+    expect(v.reason).toContain('villagenames:lunaringoldbrick')
+  })
+
+  it('sliceCurrentAttempt ignores earlier auto-confirmed missing IDs after a clean rejoin', () => {
+    const text = [
+      '[14:50:00] [Server thread/INFO] [FML]: Found a missing id from the world old:id',
+      '[14:51:00] [Server thread/INFO] [MinecraftServer]: Krutoy242 joined the game',
+      '[14:52:00] [Server thread/INFO] [NetHandlerPlayServer]: Krutoy242 lost connection: Timed out',
+    ].join('\n')
+    const sliced = sliceCurrentAttempt(text, /joined the game/i)
+    expect(sliced).not.toContain('old:id')
+  })
+
+  it('readRecentAgentLogState scopes to latest boot and waitUntilReady fast-fails on mock GuiConfirmation/GuiDisconnected', async () => {
+    const { createServer } = await import('node:net')
+    let mockPayload: Record<string, unknown> = {
+      ok          : true,
+      inWorld     : false,
+      fmlLoaded   : true,
+      screen      : 'GuiConfirmation',
+      gameplay    : 'modal',
+      ticking     : false,
+      paused      : false,
+      minimized   : false,
+      focused     : true,
+      mouseGrabbed: false,
+      mouseMode   : 'free',
+      notice      : 'Missing blocks: foo:bar',
+      screenshot  : null,
+    }
+    const server = createServer((socket) => {
+      let buf = ''
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8')
+        if (!buf.includes('\n')) return
+        socket.write(`${JSON.stringify(mockPayload)}\n`)
+        socket.end()
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    try {
+      const st = await queryAgentState(port, 1500, false)
+      expect(st?.screen).toBe('GuiConfirmation')
+
+      const dir = mkMc({ 'logs/debug.log': '[FML]: Forge Mod Loader has successfully loaded 4 mods\n' })
+      const w1 = await waitUntilReady(dir, { pattern: /joined the game/i, port }, fakeLauncher(1), {
+        timeoutMs: 10_000,
+        pollMs   : 5,
+      })
+      expect(w1.outcome).toBe('stalled')
+      expect(w1.reason).toContain('GuiConfirmation')
+
+      mockPayload = { ...mockPayload, screen: 'GuiDisconnected', gameplay: 'disconnected', notice: null }
+      const w2 = await waitUntilReady(dir, { pattern: /joined the game/i, port }, fakeLauncher(1), {
+        timeoutMs: 10_000,
+        pollMs   : 5,
+      })
+      expect(w2.outcome).toBe('stalled')
+      expect(w2.reason).toContain('GuiDisconnected')
+    }
+    finally {
+      server.close()
+    }
+  })
+
+  it('probeReadyNow falls back to current-boot e2ee-agent.jsonl and ignores pre-boot gui_confirm_blocked', async () => {
+    const staleLog = [
+      JSON.stringify({ ts: '2026-11-27T10:00:00Z', event: 'gui_confirm_blocked', summary: 'old stall' }),
+      JSON.stringify({ ts: '2026-11-27T11:00:00Z', event: 'boot', version: '0.2' }),
+    ].join('\n')
+    const dir1 = mkMc({
+      'logs/debug.log'       : '[FML]: Forge Mod Loader has successfully loaded 4 mods\n',
+      'logs/e2ee-agent.jsonl': staleLog,
+    })
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(join(dir1, 'logs/debug.log'), old, old)
+    const v1 = await probeReadyNow(dir1, { pattern: /joined the game/i }, fakeLauncher(1))
+    expect(v1.ready).toBe(true)
+
+    const currentLog = [
+      JSON.stringify({ ts: '2026-11-27T11:00:00Z', event: 'boot', version: '0.2' }),
+      JSON.stringify({ ts: '2026-11-27T11:01:00Z', event: 'gui_confirm_blocked', summary: 'real stall foo:bar' }),
+    ].join('\n')
+    const dir2 = mkMc({
+      'logs/debug.log'       : '[FML]: Forge Mod Loader has successfully loaded 4 mods\n',
+      'logs/e2ee-agent.jsonl': currentLog,
+    })
+    utimesSync(join(dir2, 'logs/debug.log'), old, old)
+    const v2 = await probeReadyNow(dir2, { pattern: /joined the game/i }, fakeLauncher(1))
+    expect(v2.ready).toBe(false)
+    expect(v2.stalled).toBe(true)
+    expect(v2.reason).toContain('real stall foo:bar')
+  })
+
+  it('probeReadyNow ignores stale debug.log predating AgentLease.launchedAt after detached restart', async () => {
+    const { claimAgentLease, clearAgentLease } = await import('../src/session/agentLease.js')
+    const dir = mkMc({
+      'logs/debug.log': '[14:28:32] [Server thread/INFO] [MinecraftServer]: Krutoy242 joined the game\n',
+    })
+    const past = new Date(Date.now() - 10_000)
+    utimesSync(join(dir, 'logs/debug.log'), past, past)
+    claimAgentLease({ gameDir: dir, isServer: false, command: 'restart --detach', gamePid: null, launchedAt: Date.now() })
+    try {
+      const v = await probeReadyNow(dir, { pattern: /joined the game/i }, fakeLauncher(1))
+      expect(v.ready).toBe(false)
+      expect(v.running).toBe(true)
+      expect(v.reason).toContain('predates current launch')
+    }
+    finally {
+      clearAgentLease(dir)
+    }
+  })
+
+  it('probeReadyNow rejects GuiDownloadTerrain, stalled in-world client, and screen none', async () => {
+    const { createServer } = await import('node:net')
+    let payload: Record<string, unknown> = {
+      ok          : true,
+      inWorld     : true,
+      fmlLoaded   : true,
+      screen      : 'GuiDownloadTerrain',
+      gameplay    : 'loading',
+      ticking     : false,
+      paused      : false,
+      minimized   : false,
+      focused     : true,
+      mouseGrabbed: false,
+      mouseMode   : 'free',
+    }
+    const server = createServer((socket) => {
+      let buf = ''
+      socket.on('data', (c) => {
+        buf += c.toString('utf8')
+        if (!buf.includes('\n')) return
+        socket.write(`${JSON.stringify(payload)}\n`)
+        socket.end()
+      })
+    })
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+    const port = (server.address() as { port: number }).port
+    try {
+      const dir = mkMc({ 'logs/debug.log': '[FML]: Forge Mod Loader has successfully loaded 4 mods\n' })
+      const old = new Date(Date.now() - 12_000)
+      utimesSync(join(dir, 'logs/debug.log'), old, old)
+
+      const vLoad = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(vLoad.ready).toBe(false)
+      expect(vLoad.reason).toContain('loading world')
+
+      payload = { ...payload, screen: 'none', gameplay: 'stalled', ticking: false }
+      const vStalled = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(vStalled.ready).toBe(false)
+      expect(vStalled.reason).toContain('stalled')
+
+      payload = { ...payload, inWorld: false, screen: 'none', autoJoin: 'idle', gameplay: 'menu' }
+      const vNone = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(vNone.ready).toBe(false)
+    }
+    finally {
+      server.close()
+    }
   })
 })

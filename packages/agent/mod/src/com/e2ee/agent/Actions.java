@@ -65,8 +65,18 @@ final class Actions {
     }
 
     // Click the first button whose label contains the given text on the
-    // current GuiScreen (e.g. "Respawn" on GuiGameOver). General GUI driver.
+    // current GuiScreen (e.g. "Respawn" on GuiGameOver, or "Yes"/"No" on GuiConfirmation).
     static JsonObject guibtn(final String label) throws Exception {
+        Object liveScreen = Mc.currentScreenSafe();
+        if (liveScreen != null) {
+            try {
+                Class<?> notifCls = Class.forName("net.minecraftforge.fml.client.GuiNotification");
+                if (notifCls.isInstance(liveScreen)) {
+                    return clickModalNotificationButton(liveScreen, label);
+                }
+            } catch (ClassNotFoundException ignored) {
+            }
+        }
         return Mc.sync(new Callable<JsonObject>() {
             @Override
             @SuppressWarnings({"unchecked", "rawtypes"})
@@ -97,6 +107,56 @@ final class Actions {
                 return SocketServer.err("no button: " + label);
             }
         });
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static synchronized JsonObject clickModalNotificationButton(Object screen, String label) throws Exception {
+        if (screen == Telemetry.dismissedModalScreen) {
+            return SocketServer.err("modal already dismissed");
+        }
+        Class<?> guiScreen = cls("net.minecraft.client.gui.GuiScreen");
+        Class<?> guiButton = cls("net.minecraft.client.gui.GuiButton");
+        List<Object> buttons = (List<Object>) ObfuscationReflectionHelper.getPrivateValue(
+            (Class) guiScreen, screen, "field_146292_n");
+        if (buttons == null) {
+            return SocketServer.err("no buttons on modal");
+        }
+        Object hit = null;
+        String hitText = null;
+        for (int i = 0; i < buttons.size(); i++) {
+            Object b = buttons.get(i);
+            String text = (String) ObfuscationReflectionHelper.getPrivateValue(
+                (Class) guiButton, b, "field_146126_j");
+            if (text != null && text.contains(label)) {
+                hit = b;
+                hitText = text;
+                break;
+            }
+        }
+        if (hit == null) {
+            return SocketServer.err("no button: " + label);
+        }
+        int id = ((Number) ObfuscationReflectionHelper.getPrivateValue(
+            (Class) guiButton, hit, "field_146127_k")).intValue();
+        Object query = Telemetry.extractQuery(screen);
+        if (query == null) {
+            return SocketServer.err("cannot extract StartupQuery from modal");
+        }
+        try {
+            Class<?> confirmCls = Class.forName("net.minecraftforge.fml.client.GuiConfirmation");
+            if (confirmCls.isInstance(screen)) {
+                query.getClass().getMethod("setResult", boolean.class).invoke(query, Boolean.valueOf(id == 0));
+            }
+        } catch (ClassNotFoundException ignored) {
+        }
+        Telemetry.dismissedModalScreen = screen;
+        query.getClass().getMethod("finish").invoke(query);
+        Telemetry.lastModalNotice = null;
+        JsonObject o = SocketServer.ok();
+        o.addProperty("screen", screen.getClass().getName());
+        o.addProperty("clicked", hitText);
+        o.addProperty("modal", true);
+        return o;
     }
 
     // Declared method names+param types of any class (runtime API probe).
@@ -441,6 +501,22 @@ final class Actions {
     // screenshots/, then the newest PNG as base64. Big reply (~0.5 MB),
     // localhost only. Proves visuals (cursor, GUI) without looking.
     static JsonObject shot() throws Exception {
+        return shot(false);
+    }
+
+    static JsonObject shot(final boolean tempOnly) throws Exception {
+        if (tempOnly) {
+            boolean minimized = Telemetry.isMinimized();
+            String path = minimized ? null : Telemetry.requestScreenshot(true);
+            JsonObject o = SocketServer.ok();
+            o.addProperty("minimized", minimized);
+            if (path != null) {
+                o.addProperty("path", path);
+            } else {
+                o.add("path", JsonNull.INSTANCE);
+            }
+            return o;
+        }
         return Mc.sync(new Callable<JsonObject>() {
             @Override
             @SuppressWarnings({"unchecked", "rawtypes"})
@@ -1165,59 +1241,144 @@ final class Actions {
                 if (folder == null) {
                     return SocketServer.err("no world");
                 }
-                AutoJoin.Result r = AutoJoin.tryJoin(folder);
+                AutoJoin.Result r = AutoJoin.requestJoin(folder);
                 if (!r.ok) {
                     JsonObject o = SocketServer.err(r.err);
                     o.addProperty("state", r.state);
                     return o;
                 }
                 JsonObject o = SocketServer.ok();
-                o.addProperty("world", folder);
+                String actual = Mc.activeWorldFolderSafe();
+                if (actual == null) {
+                    actual = AutoJoin.joiningWorld();
+                }
+                if (actual == null) {
+                    actual = AutoJoin.pendingWorld();
+                }
+                o.addProperty("world", actual != null ? actual : folder);
                 o.addProperty("state", r.state);
                 return o;
             }
         });
     }
 
-    // pos + screen + inv in ONE Mc.sync snapshot: every field is read on
-    // the client thread in a single hop, so no tick boundary can split
-    // position from inventory (shape asserted by tests, same-tick read by
-    // construction — the client thread cannot tick mid-Callable).
+    // Lock-free client snapshot + best-effort in-world pos/inv: never throws
+    // when player == null and never deadlocks on modal StartupQuery screens.
     static JsonObject state() throws Exception {
-        return Mc.sync(new Callable<JsonObject>() {
-            @Override
-            @SuppressWarnings({"unchecked", "rawtypes"})
-            public JsonObject call() throws Exception {
-                Object p = Mc.player();
-                double x = Mc.d(p, F_POSX);
-                double y = Mc.d(p, F_POSY);
-                double z = Mc.d(p, F_POSZ);
-                float yaw = Mc.f(p, F_YAW);
-                float pitch = Mc.f(p, F_PITCH);
-                java.lang.reflect.Method gh = p.getClass().getMethod(M_GETHEALTH);
-                float health = ((Number) gh.invoke(p)).floatValue();
-                Object invPlayer = ObfuscationReflectionHelper.getPrivateValue(
-                    (Class) cls("net.minecraft.entity.player.EntityPlayer"), p, "field_71071_by");
-                List<Object> main = (List<Object>) ObfuscationReflectionHelper.getPrivateValue(
-                    (Class) cls("net.minecraft.entity.player.InventoryPlayer"), invPlayer, F_MAININV);
-                JsonObject pos = new JsonObject();
-                pos.addProperty("x", x);
-                pos.addProperty("y", y);
-                pos.addProperty("z", z);
-                pos.addProperty("yaw", yaw);
-                pos.addProperty("pitch", pitch);
-                pos.addProperty("health", health);
-                JsonObject o = SocketServer.ok();
-                o.add("pos", pos);
-                o.addProperty("screen", Mc.screenName());
-                JsonArray arr = new JsonArray();
-                for (int i = 0; i < main.size(); i++) {
-                    arr.add(slotJson(main.get(i)));
-                }
-                o.add("inv", arr);
+        return state(true);
+    }
+
+    static JsonObject state(final boolean withShot) throws Exception {
+        boolean inWorld = Mc.isInWorldSafe();
+        boolean fmlLoaded = Telemetry.isFmlLoaded();
+        Object screenObj = Mc.currentScreenSafe();
+        if (Telemetry.dismissedModalScreen != null && screenObj != Telemetry.dismissedModalScreen) {
+            Telemetry.dismissedModalScreen = null;
+        }
+        boolean maskedDismissed = screenObj != null && screenObj == Telemetry.dismissedModalScreen;
+        String screen = maskedDismissed
+            ? "GuiScreenWorking"
+            : Telemetry.simpleClassName(screenObj);
+        List<String> buttons = maskedDismissed
+            ? new java.util.ArrayList<String>()
+            : Telemetry.currentButtonsSnapshot();
+        if (!maskedDismissed && buttons.isEmpty() && screenObj != null) {
+            buttons = Telemetry.readButtonsSafe(screenObj);
+        }
+        boolean paused = Mc.isGamePausedSafe();
+        boolean minimized = Telemetry.isMinimized();
+        boolean focused = Telemetry.isFocused();
+        boolean mouseGrabbed = Telemetry.isMouseGrabbed();
+        boolean ticking = Telemetry.isTickingNow();
+        String gameplay = Telemetry.gameplayState(screen, inWorld, paused, minimized, ticking);
+        String shotPath = withShot ? Telemetry.requestScreenshot(false) : null;
+        String notice = Telemetry.activeNotice();
+
+        JsonObject o = SocketServer.ok();
+        o.addProperty("inWorld", inWorld);
+        o.addProperty("fmlLoaded", fmlLoaded);
+        o.addProperty("screen", screen);
+        JsonArray btnArr = new JsonArray();
+        for (int i = 0; i < buttons.size(); i++) {
+            btnArr.add(buttons.get(i));
+        }
+        o.add("buttons", btnArr);
+        o.addProperty("gameplay", gameplay);
+        o.addProperty("ticking", ticking);
+        o.addProperty("paused", paused);
+        o.addProperty("minimized", minimized);
+        o.addProperty("focused", focused);
+        o.addProperty("mouseGrabbed", mouseGrabbed);
+        o.addProperty("mouseMode", mouseGrabbed ? "grabbed" : "free");
+        o.addProperty("autoJoin", AutoJoin.stateName());
+        String ajWorld = Mc.activeWorldFolderSafe();
+        if (ajWorld == null) {
+            ajWorld = AutoJoin.joiningWorld();
+        }
+        if (ajWorld == null) {
+            ajWorld = AutoJoin.pendingWorld();
+        }
+        if (ajWorld != null && !ajWorld.isEmpty()) {
+            o.addProperty("autoJoinWorld", ajWorld);
+        }
+        if (notice != null && !notice.isEmpty()) {
+            o.addProperty("notice", notice);
+        } else {
+            o.add("notice", JsonNull.INSTANCE);
+        }
+        if (shotPath != null) {
+            o.addProperty("screenshot", shotPath);
+        } else {
+            o.add("screenshot", JsonNull.INSTANCE);
+        }
+
+        if (inWorld && (ticking || paused) && !"GuiConfirmation".equals(screen) && !"GuiNotification".equals(screen)) {
+            try {
+                JsonObject worldData = Mc.sync(new Callable<JsonObject>() {
+                    @Override
+                    @SuppressWarnings({"unchecked", "rawtypes"})
+                    public JsonObject call() throws Exception {
+                        Object p = Mc.player();
+                        double x = Mc.d(p, F_POSX);
+                        double y = Mc.d(p, F_POSY);
+                        double z = Mc.d(p, F_POSZ);
+                        float yaw = Mc.f(p, F_YAW);
+                        float pitch = Mc.f(p, F_PITCH);
+                        java.lang.reflect.Method gh = p.getClass().getMethod(M_GETHEALTH);
+                        float health = ((Number) gh.invoke(p)).floatValue();
+                        Object invPlayer = ObfuscationReflectionHelper.getPrivateValue(
+                            (Class) cls("net.minecraft.entity.player.EntityPlayer"), p, "field_71071_by");
+                        List<Object> main = (List<Object>) ObfuscationReflectionHelper.getPrivateValue(
+                            (Class) cls("net.minecraft.entity.player.InventoryPlayer"), invPlayer, F_MAININV);
+                        JsonObject pos = new JsonObject();
+                        pos.addProperty("x", x);
+                        pos.addProperty("y", y);
+                        pos.addProperty("z", z);
+                        pos.addProperty("yaw", yaw);
+                        pos.addProperty("pitch", pitch);
+                        pos.addProperty("health", health);
+                        JsonObject w = new JsonObject();
+                        w.add("pos", pos);
+                        JsonArray arr = new JsonArray();
+                        for (int i = 0; i < main.size(); i++) {
+                            arr.add(slotJson(main.get(i)));
+                        }
+                        w.add("inv", arr);
+                        return w;
+                    }
+                }, 400L);
+                o.add("pos", worldData.get("pos"));
+                o.add("inv", worldData.get("inv"));
                 return o;
+            } catch (Throwable syncErr) {
+                o.addProperty("syncStalled", true);
             }
-        });
+        } else if (inWorld && !ticking && !paused) {
+            o.addProperty("syncStalled", true);
+        }
+        o.add("pos", JsonNull.INSTANCE);
+        o.add("inv", new JsonArray());
+        return o;
     }
 
     // One ItemStack as JsonElement (null element per empty slot).

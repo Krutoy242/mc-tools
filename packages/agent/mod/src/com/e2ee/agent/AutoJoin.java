@@ -44,6 +44,8 @@ final class AutoJoin {
     private static volatile long armedAtNanos = 0;
     private static volatile long armedAtTick = 0;
     private static volatile boolean bootAutoJoinDone = false;
+    private static volatile String queuedLaunchWorld = null;
+    private static volatile boolean launchInProgress = false;
     private static long clientTicks = 0;
 
     static String stateName() {
@@ -61,12 +63,28 @@ final class AutoJoin {
         return state == ST_PENDING ? targetWorld : null;
     }
 
+    static String joiningWorld() {
+        return state == ST_JOINING ? targetWorld : null;
+    }
+
+    private static void logTransition(String transition, String world, String detail) {
+        com.google.gson.JsonObject o = new com.google.gson.JsonObject();
+        o.addProperty("state", transition);
+        if (world != null) {
+            o.addProperty("world", world);
+        }
+        if (detail != null) {
+            o.addProperty("detail", detail);
+        }
+        AgentLog.log("auto_join", o);
+    }
+
     @SubscribeEvent
     public void onGui(GuiOpenEvent e) {
         if (state == ST_PENDING || state == ST_JOINING || state == ST_LOADED) {
             return;
         }
-        if (bootAutoJoinDone && state != ST_FAILED) {
+        if (bootAutoJoinDone) {
             return;
         }
         if (!Loader.instance().hasReachedState(LoaderState.AVAILABLE)) {
@@ -100,10 +118,19 @@ final class AutoJoin {
             return;
         }
         clientTicks++;
+        String queued = queuedLaunchWorld;
+        if (queued != null) {
+            queuedLaunchWorld = null;
+            launchNow(queued);
+            return;
+        }
         if (state == ST_PENDING) {
             pollPending();
         } else if (state == ST_JOINING) {
             pollJoining();
+        } else if (state == ST_LOADED && !isWorldLoadedNow() && !isIntegratedServerRunningNow()) {
+            state = ST_IDLE;
+            targetWorld = null;
         }
     }
 
@@ -124,7 +151,7 @@ final class AutoJoin {
         if (world == null) {
             return;
         }
-        Result r = tryJoin(world);
+        Result r = requestJoin(world);
         if (!r.ok) {
             AgentMod.LOG.warn("E2EE-AGENT menu join deferred (" + r.err + ")");
         }
@@ -132,10 +159,18 @@ final class AutoJoin {
 
     private static void pollJoining() {
         if (!isWorldLoadedNow()) {
+            if (!launchInProgress && queuedLaunchWorld == null && !isIntegratedServerRunningNow()) {
+                String failedWorld = targetWorld;
+                state = ST_FAILED;
+                targetWorld = null;
+                AgentMod.LOG.warn("E2EE-AGENT join aborted/stopped before world loaded: " + failedWorld);
+                logTransition("failed", failedWorld, "aborted");
+            }
             return;
         }
         state = ST_LOADED;
         AgentMod.LOG.info("E2EE-AGENT world loaded: " + targetWorld);
+        logTransition("loaded", targetWorld, null);
         consumeWorldFile();
     }
 
@@ -147,6 +182,7 @@ final class AutoJoin {
         bootAutoJoinDone = true;
         AgentMod.LOG.info("E2EE-AGENT delaying auto-join of " + world
             + " (" + (MENU_DELAY_NANOS / 1_000_000_000L) + "s)");
+        logTransition("pending", world, null);
     }
 
     private static synchronized void clearPending() {
@@ -172,14 +208,22 @@ final class AutoJoin {
     // E2EE_FORCE_WORLD env, then reducer-written e2ee-world.txt.
     // The winning source is logged (debug) so a wrong world is traceable.
     static String joinFolder() {
+        return joinFolder(true);
+    }
+
+    static String joinFolder(boolean logSource) {
         String world = System.getProperty("e2ee.world");
         if (world != null && !world.trim().isEmpty()) {
-            AgentMod.LOG.debug("E2EE-AGENT join source: -De2ee.world (deprecated)");
+            if (logSource) {
+                AgentMod.LOG.debug("E2EE-AGENT join source: -De2ee.world (deprecated)");
+            }
             return world.trim();
         }
         world = System.getenv("E2EE_FORCE_WORLD");
         if (world != null && !world.trim().isEmpty()) {
-            AgentMod.LOG.debug("E2EE-AGENT join source: E2EE_FORCE_WORLD env");
+            if (logSource) {
+                AgentMod.LOG.debug("E2EE-AGENT join source: E2EE_FORCE_WORLD env");
+            }
             return world.trim();
         }
         try {
@@ -189,7 +233,9 @@ final class AutoJoin {
                 mc, "field_71412_D");
             File f = new File(dir, "e2ee-world.txt");
             if (!f.isFile()) {
-                AgentMod.LOG.debug("E2EE-AGENT join source: none");
+                if (logSource) {
+                    AgentMod.LOG.debug("E2EE-AGENT join source: none");
+                }
                 return null;
             }
             // readAllLines (not Scanner) so no FD survives on Windows and
@@ -197,23 +243,27 @@ final class AutoJoin {
             List<String> lines = Files.readAllLines(f.toPath(), StandardCharsets.UTF_8);
             String line = lines.isEmpty() ? "" : lines.get(0).trim();
             if (line.isEmpty()) {
-                AgentMod.LOG.debug("E2EE-AGENT join source: none (empty file)");
+                if (logSource) {
+                    AgentMod.LOG.debug("E2EE-AGENT join source: none (empty file)");
+                }
                 return null;
             }
-            AgentMod.LOG.debug("E2EE-AGENT join source: e2ee-world.txt");
+            if (logSource) {
+                AgentMod.LOG.debug("E2EE-AGENT join source: e2ee-world.txt");
+            }
             return line;
         } catch (Exception e) {
-            AgentMod.LOG.warn("E2EE-AGENT world file unreadable: " + e);
+            if (logSource) {
+                AgentMod.LOG.warn("E2EE-AGENT world file unreadable: " + e);
+            }
             return null;
         }
     }
 
-    // Load folderName now (caller must be on the client thread: Mc.sync or
-    // a GUI/tick event). Idempotent: already-loaded / joining answer ok
-    // without relaunching; a request for the world already counting down
-    // answers "pending"; a different world cancels that countdown and loads
-    // immediately. FAILED is retryable.
-    static synchronized Result tryJoin(String folderName) {
+    // Validate and queue folderName to launch on the next client tick so
+    // socket `join` returns immediately instead of blocking Mc.sync across
+    // launchIntegratedServer and StartupQuery modals.
+    static synchronized Result requestJoin(String folderName) {
         if (state == ST_PENDING) {
             if (folderName.equals(targetWorld)) {
                 return new Result(true, "pending", null);
@@ -227,7 +277,12 @@ final class AutoJoin {
             state = ST_IDLE;
         }
         if (state == ST_JOINING && !isWorldLoadedNow()) {
-            return new Result(true, "joining", null);
+            if (!launchInProgress && queuedLaunchWorld == null && !isIntegratedServerRunningNow()) {
+                state = ST_FAILED;
+                targetWorld = null;
+            } else {
+                return new Result(true, "joining", null);
+            }
         }
         if (!Loader.instance().hasReachedState(LoaderState.AVAILABLE)) {
             return new Result(false, "idle", "mods not ready");
@@ -237,13 +292,13 @@ final class AutoJoin {
             Object mc = Mc.minecraft();
             if (isWorldLoadedNow()) {
                 state = ST_LOADED;
-                targetWorld = folderName;
+                targetWorld = Mc.activeWorldFolderSafe();
                 consumeWorldFile();
                 return new Result(true, "already-loaded", null);
             }
             if (isIntegratedServerRunningNow()) {
-                // Someone else started a world load; just watch it.
-                targetWorld = folderName;
+                // Someone else started a world load; just watch it without overwriting its folder name.
+                targetWorld = Mc.activeWorldFolderSafe();
                 state = ST_JOINING;
                 return new Result(true, "joining", null);
             }
@@ -251,44 +306,85 @@ final class AutoJoin {
                 state = ST_FAILED;
                 return new Result(false, "failed", "no such world: " + folderName);
             }
-            // launchIntegratedServer, known SRG name first (stable_39),
-            // shape scan (String, String, *) as fallback.
-            Method target = null;
-            try {
-                target = mc.getClass().getMethod("func_71371_a", String.class,
-                    String.class,
-                    Class.forName("net.minecraft.world.WorldSettings"));
-                AgentMod.LOG.debug("E2EE-AGENT launch via func_71371_a");
-            } catch (Exception e) {
-                for (Method m : mc.getClass().getMethods()) {
-                    Class<?>[] p = m.getParameterTypes();
-                    if (p.length == 3 && p[0] == String.class && p[1] == String.class) {
-                        target = m;
-                        break;
-                    }
-                }
-                if (target != null) {
-                    AgentMod.LOG.debug("E2EE-AGENT launch via shape scan: "
-                        + target.getName());
-                }
-            }
-            if (target == null) {
+            if (findLaunchMethod(mc) == null) {
                 state = ST_FAILED;
                 return new Result(false, "failed", "no launch method");
             }
             targetWorld = folderName;
             state = ST_JOINING;
+            queuedLaunchWorld = folderName;
             AgentMod.LOG.info("E2EE-AGENT auto-joining " + folderName);
+            logTransition("joining", folderName, null);
+            return new Result(true, "joining", null);
+        } catch (Exception e) {
+            state = ST_FAILED;
+            targetWorld = null;
+            queuedLaunchWorld = null;
+            return new Result(false, "failed", "join failed: " + e);
+        }
+    }
+
+    // Must run on the Client thread without holding AutoJoin.class monitor.
+    private static void launchNow(String folderName) {
+        launchInProgress = true;
+        try {
+            Object mc = Mc.minecraft();
+            if (isWorldLoadedNow()) {
+                state = ST_LOADED;
+                targetWorld = Mc.activeWorldFolderSafe();
+                consumeWorldFile();
+                return;
+            }
+            if (isIntegratedServerRunningNow()) {
+                targetWorld = Mc.activeWorldFolderSafe();
+                state = ST_JOINING;
+                return;
+            }
+            Method target = findLaunchMethod(mc);
+            if (target == null) {
+                state = ST_FAILED;
+                targetWorld = null;
+                logTransition("failed", folderName, "no launch method");
+                return;
+            }
             try {
                 target.invoke(mc, folderName, folderName, (Object) null);
             } catch (Exception e) {
                 state = ST_FAILED;
-                return new Result(false, "failed", "launch failed: " + e);
+                targetWorld = null;
+                logTransition("failed", folderName, String.valueOf(e));
+                return;
             }
-            return new Result(true, "joining", null);
+            if (!isWorldLoadedNow() && !isIntegratedServerRunningNow()) {
+                state = ST_FAILED;
+                targetWorld = null;
+                logTransition("failed", folderName, "aborted");
+            }
         } catch (Exception e) {
             state = ST_FAILED;
-            return new Result(false, "failed", "join failed: " + e);
+            targetWorld = null;
+            logTransition("failed", folderName, String.valueOf(e));
+        } finally {
+            launchInProgress = false;
+        }
+    }
+
+    private static Method findLaunchMethod(Object mc) {
+        try {
+            Method m = mc.getClass().getMethod("func_71371_a", String.class,
+                String.class,
+                Class.forName("net.minecraft.world.WorldSettings"));
+            AgentMod.LOG.debug("E2EE-AGENT launch via func_71371_a");
+            return m;
+        } catch (Exception e) {
+            for (Method m : mc.getClass().getMethods()) {
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length == 3 && p[0] == String.class && p[1] == String.class) {
+                    AgentMod.LOG.debug("E2EE-AGENT launch via shape scan: " + m.getName());
+                    return m;
+                }
+            }
+            return null;
         }
     }
 
@@ -304,12 +400,22 @@ final class AutoJoin {
     }
 
     private static boolean isIntegratedServerRunningNow() {
+        if (isMenuOrDisconnectedScreen()) {
+            return false;
+        }
         try {
             Object mc = Mc.minecraft();
             Class<?> c = Class.forName(MC);
             Object server = ObfuscationReflectionHelper.getPrivateValue(
                 (Class) c, mc, "field_71437_Z");
             if (server != null) {
+                try {
+                    Object stopped = server.getClass().getMethod("func_71241_aa").invoke(server);
+                    if (Boolean.TRUE.equals(stopped)) {
+                        return false;
+                    }
+                } catch (Throwable ignored) {
+                }
                 return true;
             }
             Object flag = ObfuscationReflectionHelper.getPrivateValue(
@@ -318,6 +424,15 @@ final class AutoJoin {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private static boolean isMenuOrDisconnectedScreen() {
+        String s = Mc.screenNameSafe();
+        return "GuiMainMenu".equals(s)
+            || "GuiCustom".equals(s)
+            || "GuiWorldSelection".equals(s)
+            || "GuiMultiplayer".equals(s)
+            || "GuiDisconnected".equals(s);
     }
 
     // Refuse a name with no save on disk: launchIntegratedServer would

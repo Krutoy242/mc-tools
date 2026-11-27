@@ -125,6 +125,7 @@ const restartCmd = defineCommand({
     detach   : { type: 'boolean', alias: 'D', description: 'Launch and return immediately; poll with `reducer ready`' },
     strict   : { type: 'boolean', alias: 's', description: 'Fail (exit 1) on post-load log ERROR/FATAL instead of warning' },
     reinstall: { type: 'boolean', description: '--server: re-run the loader installer (after a loader bump)' },
+    force    : { type: 'boolean', alias: 'f', description: 'Take over even if another active agent owns this target' },
   },
   async run({ args }) {
     const mcPath = mcPathOf(args)
@@ -166,6 +167,7 @@ const restartCmd = defineCommand({
       strict   : Boolean(args.strict),
       server   : Boolean(args.server),
       reinstall: Boolean(args.reinstall),
+      force    : Boolean(args.force),
     })
   },
 })
@@ -190,9 +192,14 @@ const readyCmd = defineCommand({
 
 const killCmd = defineCommand({
   meta: { name: 'kill', description: 'Kill the running Minecraft process for this instance' },
-  args: { ...cwdArg, ...dryArg, ...serverArg },
+  args: {
+    ...cwdArg,
+    ...dryArg,
+    ...serverArg,
+    force: { type: 'boolean', alias: 'f', description: 'Take over even if another active agent owns this target' },
+  },
   async run({ args }) {
-    process.exitCode = await runKill(mcPathOf(args), Boolean(args.dry), Boolean(args.server))
+    process.exitCode = await runKill(mcPathOf(args), Boolean(args.dry), Boolean(args.server), Boolean(args.force))
   },
 })
 
@@ -265,7 +272,7 @@ const binaryArgs = {
   ...cwdArg,
   ...dryArg,
   ...serverArg,
-  force   : { type: 'boolean', alias: 'f', description: 'Ignore config validation problems' },
+  force   : { type: 'boolean', alias: 'f', description: 'Ignore config validation problems / override active parallel agent lock' },
   continue: { type: 'boolean', alias: 'c', description: 'Resume a previously interrupted session' },
   new     : { type: 'boolean', alias: 'n', description: 'Discard an interrupted session and start fresh' },
   trusted : { type: 'string', alias: 't', description: 'Mods kept disabled (known-good)' },
@@ -336,7 +343,7 @@ const mainCli = defineCommand({
     ...cwdArg,
     ...dryArg,
     ...serverArg,
-    force   : { type: 'boolean', alias: 'f', description: 'Binary search: ignore config validation problems' },
+    force   : { type: 'boolean', alias: 'f', description: 'Binary search: ignore config validation problems / override active parallel agent lock' },
     continue: { type: 'boolean', alias: 'c', description: 'Resume a previously interrupted session' },
     new     : { type: 'boolean', alias: 'n', description: 'Discard an interrupted session and start fresh' },
     trusted : { type: 'string', alias: 't', description: 'Binary search: mods kept disabled (known-good)' },

@@ -6,7 +6,7 @@ set -euo pipefail
 MODDIR="$(cd "$(dirname "$0")" && pwd)"
 # Prism libraries dir: override with PRISM_LIBS. Default is the standard
 # Windows PrismLauncher data dir (no absolute user paths elsewhere).
-PL="${PRISM_LIBS:-$APPDATA/PrismLauncher/libraries}"
+PL="${PRISM_LIBS:-${APPDATA:-${AppData:-$HOME/AppData/Roaming}}/PrismLauncher/libraries}"
 FORGE_JAR="$PL/net/minecraftforge/forge/1.12.2-14.23.5.2860/forge-1.12.2-14.23.5.2860-universal.jar"
 LOG4J_JAR="$PL/org/apache/logging/log4j/log4j-api/2.17.1/log4j-api-2.17.1.jar"
 # Gson ships with Minecraft (vanilla lib) — compile against Prism's copy,

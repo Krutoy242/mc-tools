@@ -1,4 +1,5 @@
 import type { Capability, ReadyConfig } from '../config.js'
+import type { ClientTelemetry } from '../launcher/index.js'
 import type { Mod } from '../Mod.js'
 import type { ActionKind, ActionPlan } from './modActions.js'
 import type { Target } from './target.js'
@@ -12,12 +13,14 @@ import { loadConditions } from '../binary/conditions.js'
 import { validateConditions } from '../binary/validate.js'
 import { describeLauncher, probeReadyNow, restartAndMonitor, scanLogErrors, stallHint, waitUntilReady } from '../launcher/index.js'
 import { placeGameWindow } from '../launcher/place-window.js'
+import { claimAgentLease, clearAgentLeaseIfAllowed, inspectAgentLease, touchAgentLeaseIfOwned } from '../session/agentLease.js'
 import {
   clearSession,
   readSession,
   snapshotMods,
   writeSession,
 } from '../session/lock.js'
+import { appendAutomationLog } from './automationLog.js'
 import { formatFind } from './find.js'
 import { applyPlan, computeAction, computeCombined, isConflict } from './modActions.js'
 import { ensurePatchCheckForBoot, restorePatchCheckFlag } from './patchCheck.js'
@@ -126,6 +129,47 @@ function probeSignals(ready: ReadyConfig) {
   }
 }
 
+function formatTelemetryLines(t?: ClientTelemetry): string[] {
+  if (!t) return []
+  const lines = [
+    `CLIENT  gameplay=${t.gameplay} · screen=${t.screen} · mouse=${t.mouseMode} (grabbed=${t.mouseGrabbed}) · ticking=${t.ticking} · paused=${t.paused} · minimized=${t.minimized} · screenshot=${t.screenshot ?? 'none'}`,
+  ]
+  if (t.notice) lines.push(`NOTICE  ${t.notice}`)
+  return lines
+}
+
+async function guardParallelAgent(
+  target  : Target,
+  command : string,
+  opts    : { mutating: boolean, force?: boolean }
+): Promise<{ allowed: boolean, liveGamePid: number | null }> {
+  const liveGamePid = await target.launcher.getPid().catch(() => null)
+  const insp = inspectAgentLease({
+    gameDir : target.gameDir,
+    isServer: target.isServer,
+    liveGamePid,
+  })
+  if (insp.foreign) {
+    const blocked = Boolean(opts.mutating && insp.foreignReliable && !opts.force)
+    appendAutomationLog(target.gameDir, 'lease_conflict', {
+      command,
+      isServer    : target.isServer,
+      mutating    : opts.mutating,
+      force       : Boolean(opts.force),
+      blocked,
+      foreignOwner: insp.lease?.ownerId ?? null,
+      foreignCmd  : insp.lease?.command ?? null,
+      liveGamePid,
+    })
+    if (blocked) {
+      consola.error(insp.blockReason!)
+      return { allowed: false, liveGamePid }
+    }
+    if (insp.warning) consola.warn(insp.warning)
+  }
+  return { allowed: true, liveGamePid }
+}
+
 /** The pack's roster for whichever game `target` names. */
 async function rosterOf(target: Target) {
   return loadRuntime(target.gameDir, { packPath: target.packDir, config: target.config })
@@ -205,6 +249,8 @@ export async function runAction(input: ActionInput): Promise<number> {
   const { mcPath, kind, queries, dry } = input
   const target = await openTarget({ mcPath, server: input.server, provision: true, dry })
   reportProvision(target)
+  const parallelGuard = await guardParallelAgent(target, `action:${kind}`, { mutating: !dry, force: false })
+  if (!parallelGuard.allowed) return 1
   const runtime = await rosterOf(target)
 
   const guard = guardSession(target.gameDir, runtime.mods, { continue: input.continue, new: input.new })
@@ -261,12 +307,16 @@ export interface RestartInput {
   server?   : boolean
   /** Server only: re-run the loader installer before booting. */
   reinstall?: boolean
+  /** Override another active agent's ownership lock. */
+  force?    : boolean
 }
 
 export async function runRestart(input: RestartInput): Promise<number> {
   const { mcPath, dry } = input
   const target = await openTarget({ mcPath, server: input.server, provision: true, dry, reinstall: input.reinstall })
   reportProvision(target)
+  const guard = await guardParallelAgent(target, 'restart', { mutating: !dry, force: input.force })
+  if (!guard.allowed) return 1
   const runtime = await rosterOf(target)
 
   const modes = ([
@@ -373,14 +423,20 @@ export async function runRestart(input: RestartInput): Promise<number> {
       consola.log(`killed existing ${launcher.name} PID ${existing}`)
     }
     await sleep(3000) // let the OS release file handles before relaunch
+    const launchTs = Date.now()
+    claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart --detach', gamePid: null, launchedAt: launchTs, fresh: true })
     await launcher.launch()
-    if (!target.isServer) kickPlaceWindow(true, await launcher.getPid() ?? undefined)
+    const launchedPid = await launcher.getPid().catch(() => null)
+    claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart --detach', gamePid: launchedPid, launchedAt: launchTs })
+    appendAutomationLog(target.gameDir, 'restart_launch', { isServer: target.isServer, detach: true, pid: launchedPid })
+    if (!target.isServer) kickPlaceWindow(true, launchedPid ?? undefined)
     if (patch.flipped) kickPatchCheckRestore(target.gameDir)
     consola.success(`launched via ${launcher.name}: ${await describeLauncher(launcher)}. Poll with \`reducer ready\` (or \`reducer ready --wait\`).`)
     return 0
   }
 
   // ----- blocking restart + monitor (no session lock held) -----
+  claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart', gamePid: null, fresh: true })
   consola.start(`restarting via ${launcher.name} …`)
   // The placer starts on the first monitor tick (post-launch evidence), bound
   // to the launched PID — never before launch, never a stranger window.
@@ -397,6 +453,7 @@ export async function runRestart(input: RestartInput): Promise<number> {
   let hinted = false
   const result = await restartAndMonitor(target.gameDir, launcher, {
     ...signals,
+    onLaunched: launchTs => claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart', gamePid: null, launchedAt: launchTs }),
     log       : m => consola.log(m),
     onProgress: ({ elapsed, lastLine, stalledMs }) => {
       kickPlacerOnce()
@@ -425,6 +482,20 @@ export async function runRestart(input: RestartInput): Promise<number> {
 
   // ── Block 1: did it load? (liveness — the exit code follows this) ──
   const game = target.isServer ? 'the server' : 'Minecraft'
+  appendAutomationLog(target.gameDir, 'restart_result', {
+    isServer    : target.isServer,
+    outcome     : result.outcome,
+    reached     : result.reached ?? null,
+    pid         : result.pid ?? null,
+    lastLine    : result.lastLine ?? null,
+    crashSummary: result.crashSummary ?? null,
+  })
+  if ((result.outcome === 'idle' || result.outcome === 'stalled' || result.outcome === 'timeout') && result.pid) {
+    claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart', gamePid: result.pid })
+  }
+  else if (result.outcome === 'crash' || result.outcome === 'exit') {
+    clearAgentLeaseIfAllowed({ gameDir: target.gameDir, isServer: target.isServer, force: input.force })
+  }
   if (result.outcome === 'crash') {
     consola.error(`LOAD ✗ ${game} crashed:`)
     if (result.crashSummary) process.stderr.write(`${result.crashSummary}\n`)
@@ -437,7 +508,7 @@ export async function runRestart(input: RestartInput): Promise<number> {
     return 1
   }
   if (result.outcome === 'stalled') {
-    consola.error(`LOAD ✗ ${game} stalled on a confirmation screen (blank window, dead log) — no unattended run clicks it through.`)
+    consola.error(`LOAD ✗ ${game} stalled during boot/world join — not waiting out the timeout.`)
     explainStage()
     return 1
   }
@@ -481,11 +552,15 @@ export async function runReady(input: ReadyInput): Promise<number> {
   const target = await openTarget({ mcPath: input.mcPath, server: input.server })
   const launcher = target.launcher
   const signals = probeSignals(target.ready)
+  const { liveGamePid } = await guardParallelAgent(target, input.wait ? 'ready --wait' : 'ready', { mutating: false })
 
   if (!input.wait) {
-    const v = await probeReadyNow(target.gameDir, signals, launcher)
+    const v = await probeReadyNow(target.gameDir, signals, launcher, { isServer: target.isServer, shot: !target.isServer })
     if (v.ready) consola.success(`ready ✔ ${v.reason}`)
     else consola.warn(`not ready ✗ ${v.reason}`)
+    for (const line of formatTelemetryLines(v.telemetry)) out(line)
+    if (v.running) touchAgentLeaseIfOwned({ gameDir: target.gameDir, isServer: target.isServer, command: 'ready', gamePid: liveGamePid })
+    appendAutomationLog(target.gameDir, 'ready', { isServer: target.isServer, wait: false, ready: v.ready, running: v.running, reason: v.reason })
     return v.ready ? 0 : 1
   }
 
@@ -493,12 +568,26 @@ export async function runReady(input: ReadyInput): Promise<number> {
     timeoutMs: input.timeout,
     // The boot that precedes this call is the only one that can be blamed.
     since    : Date.now() - 60_000,
+    isServer : target.isServer,
+    shot     : !target.isServer,
   })
+  appendAutomationLog(target.gameDir, 'ready', { isServer: target.isServer, wait: true, outcome: v.outcome, ready: v.ready, reason: v.reason })
   if (v.outcome === 'ready') {
     consola.success(`ready ✔ ${v.reason}`)
+    for (const line of formatTelemetryLines(v.telemetry)) out(line)
+    const pid = await launcher.getPid().catch(() => null)
+    touchAgentLeaseIfOwned({ gameDir: target.gameDir, isServer: target.isServer, command: 'ready --wait', gamePid: pid })
     return 0
   }
+  for (const line of formatTelemetryLines(v.telemetry)) out(line)
+  if (v.outcome === 'stalled') {
+    const pid = await launcher.getPid().catch(() => null)
+    touchAgentLeaseIfOwned({ gameDir: target.gameDir, isServer: target.isServer, command: 'ready --wait', gamePid: pid })
+    consola.error(`LOAD ✗ ${v.reason} — not waiting out the timeout.`)
+    return 1
+  }
   if (v.outcome === 'dead') {
+    clearAgentLeaseIfAllowed({ gameDir: target.gameDir, isServer: target.isServer })
     consola.error(`LOAD ✗ ${v.reason} — not waiting out the timeout.`)
     if (v.diagnostics) process.stderr.write(`${v.diagnostics}\n`)
     else consola.warn('nothing in crash-reports/ or debug.log explains it — check the launcher console.')
@@ -508,11 +597,14 @@ export async function runReady(input: ReadyInput): Promise<number> {
   return 1
 }
 
-export async function runKill(mcPath: string, dry: boolean, server = false): Promise<number> {
+export async function runKill(mcPath: string, dry: boolean, server = false, force = false): Promise<number> {
   const target = await openTarget({ mcPath, server })
+  const guard = await guardParallelAgent(target, 'kill', { mutating: !dry, force })
+  if (!guard.allowed) return 1
   const launcher = target.launcher
   const pid = await launcher.getPid()
   if (!pid) {
+    if (!dry) clearAgentLeaseIfAllowed({ gameDir: target.gameDir, isServer: target.isServer, force })
     consola.warn(`${target.isServer ? 'The server' : 'Minecraft'} is not running — nothing to kill.`)
     return 0
   }
@@ -521,6 +613,8 @@ export async function runKill(mcPath: string, dry: boolean, server = false): Pro
     return 0
   }
   await launcher.kill(pid)
+  clearAgentLeaseIfAllowed({ gameDir: target.gameDir, isServer: target.isServer, force })
+  appendAutomationLog(target.gameDir, 'kill', { isServer: target.isServer, pid })
   consola.success(`killed ${launcher.name} PID ${pid}.`)
   consola.warn('tip: prefer `restart` to reboot the game in one step.')
   return 0
@@ -554,11 +648,14 @@ export async function runFind(input: FindInput): Promise<number> {
 export async function runStatus(mcPath: string, server = false): Promise<number> {
   const target = await openTarget({ mcPath, server, provision: true })
   reportProvision(target)
+  await guardParallelAgent(target, 'status', { mutating: false })
   const runtime = await rosterOf(target)
   // Lead with liveness so "what's happening right now" is the first line.
   const launcher = target.launcher
-  const v = await probeReadyNow(target.gameDir, probeSignals(target.ready), launcher)
+  const v = await probeReadyNow(target.gameDir, probeSignals(target.ready), launcher, { isServer: target.isServer, shot: !target.isServer })
   out(`GAME  ${v.ready ? 'ready' : 'not ready'} — ${v.reason}`)
+  for (const line of formatTelemetryLines(v.telemetry)) out(line)
+  appendAutomationLog(target.gameDir, 'status', { isServer: target.isServer, ready: v.ready, running: v.running, reason: v.reason })
   out(summarizeRoster(runtime.mods))
   warnLostCapabilities(runtime.mods, target.capabilities)
   for (const l of summarizeDiagnostics(runtime.warnings)) out(l)
@@ -583,6 +680,10 @@ export async function runBinary(input: BinaryInput): Promise<number> {
   const { mcPath, dry, force } = input
   const target = await openTarget({ mcPath, server: input.server, provision: true, dry })
   reportProvision(target)
+  if (!dry) {
+    const parallelGuard = await guardParallelAgent(target, 'binary', { mutating: true, force })
+    if (!parallelGuard.allowed) return 1
+  }
   const runtime = await rosterOf(target)
 
   const guard = guardSession(target.gameDir, runtime.mods, { continue: input.continue, new: input.new })
@@ -622,27 +723,35 @@ export async function runBinary(input: BinaryInput): Promise<number> {
   const ignored = resolveMods(runtime.mods, input.ignored)
   if (reportResolveFailures([...trusted.failures, ...ignored.failures])) return 1
 
-  const result = await runAutoBinary({
-    mcDir     : target.gameDir,
-    mods      : runtime.mods,
-    conditions,
-    launcher  : target.launcher,
-    dry,
-    trusted   : trusted.mods,
-    ignored   : ignored.mods,
-    log       : m => consola.log(m),
-    onProgress: (status, iterations) => {
-      writeSession(target.gameDir, {
-        phase   : 'bisecting',
-        snapshot: snapshotMods(runtime.mods),
-        binary  : {
-          configPath: input.configPath,
-          statuses  : Object.fromEntries([...status].map(([m, s]) => [m.fileNameNoExt, s])),
-          iterations,
-        },
-      })
-    },
-  })
+  if (!dry) claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'binary', gamePid: null, fresh: true })
+  let result: Awaited<ReturnType<typeof runAutoBinary>>
+  try {
+    result = await runAutoBinary({
+      mcDir     : target.gameDir,
+      mods      : runtime.mods,
+      conditions,
+      launcher  : target.launcher,
+      dry,
+      trusted   : trusted.mods,
+      ignored   : ignored.mods,
+      log       : m => consola.log(m),
+      onProgress: (status, iterations) => {
+        if (!dry) claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'binary' })
+        writeSession(target.gameDir, {
+          phase   : 'bisecting',
+          snapshot: snapshotMods(runtime.mods),
+          binary  : {
+            configPath: input.configPath,
+            statuses  : Object.fromEntries([...status].map(([m, s]) => [m.fileNameNoExt, s])),
+            iterations,
+          },
+        })
+      },
+    })
+  }
+  finally {
+    if (!dry) clearAgentLeaseIfAllowed({ gameDir: target.gameDir, isServer: target.isServer, force })
+  }
 
   if (result.outcome === 'culprit' && result.culprit) {
     consola.success(`CULPRIT FOUND: ${result.culprit.displayName} ◂${result.culprit.fileNameNoExt}▸`)

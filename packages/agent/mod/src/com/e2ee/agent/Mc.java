@@ -1,13 +1,15 @@
 package com.e2ee.agent;
 
+import java.io.File;
 import java.lang.reflect.Method;
+import java.util.Queue;
 import java.util.concurrent.Callable;
-import com.google.gson.JsonArray;
-import com.google.gson.JsonNull;
-import com.google.gson.JsonObject;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import com.google.gson.JsonObject;
 import net.minecraftforge.fml.common.ObfuscationReflectionHelper;
 
 // All net.minecraft access: prod runtime only, SRG names as strings.
@@ -32,20 +34,29 @@ final class Mc {
     private static Class<?> minecraftClass;
     private static Class<?> entityClass;
     private static Class<?> livingClass;
-    private static Object minecraft;
+    private static volatile Object minecraft;
     private static Method addScheduledTask;
+    private static final Queue<Runnable> MODAL_QUEUE = new ConcurrentLinkedQueue<Runnable>();
+    private static final Object MC_LOCK = new Object();
 
-    static synchronized Object minecraft() throws Exception {
-        if (minecraft != null) {
-            return minecraft;
+    static Object minecraft() throws Exception {
+        Object mc = minecraft;
+        if (mc != null) {
+            return mc;
         }
-        minecraftClass = Class.forName("net.minecraft.client.Minecraft");
-        // Declaring classes: leaf lookup misses inherited fields.
-        entityClass = Class.forName("net.minecraft.entity.Entity");
-        livingClass = Class.forName("net.minecraft.entity.EntityLivingBase");
-        minecraft = minecraftClass.getMethod(M_GETMINECRAFT).invoke(null);
-        addScheduledTask = minecraftClass.getMethod(M_ADDSCHEDULED, Runnable.class);
-        return minecraft;
+        synchronized (MC_LOCK) {
+            if (minecraft != null) {
+                return minecraft;
+            }
+            minecraftClass = Class.forName("net.minecraft.client.Minecraft");
+            // Declaring classes: leaf lookup misses inherited fields.
+            entityClass = Class.forName("net.minecraft.entity.Entity");
+            livingClass = Class.forName("net.minecraft.entity.EntityLivingBase");
+            Object inst = minecraftClass.getMethod(M_GETMINECRAFT).invoke(null);
+            addScheduledTask = minecraftClass.getMethod(M_ADDSCHEDULED, Runnable.class);
+            minecraft = inst;
+            return inst;
+        }
     }
 
     static Class<?> entityClass() throws Exception {
@@ -53,12 +64,138 @@ final class Mc {
         return entityClass;
     }
 
-    // Run job on the client thread, wait for the result (5s max).
+    static void drainModalQueue() {
+        Runnable r;
+        while ((r = MODAL_QUEUE.poll()) != null) {
+            try {
+                r.run();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     static <T> T sync(Callable<T> job) throws Exception {
+        return sync(job, 5000L);
+    }
+
+    // Run job on the client thread, drained by BOTH Minecraft.addScheduledTask
+    // AND ClientTick/DrawScreen hooks so modal screens do not stall callers.
+    static <T> T sync(Callable<T> job, long timeoutMs) throws Exception {
         Object mc = minecraft();
-        FutureTask<T> task = new FutureTask<T>(job);
-        addScheduledTask.invoke(mc, task);
-        return task.get(5, TimeUnit.SECONDS);
+        final FutureTask<T> task = new FutureTask<T>(job);
+        final AtomicBoolean started = new AtomicBoolean(false);
+        Runnable once = new Runnable() {
+            @Override
+            public void run() {
+                if (started.compareAndSet(false, true)) {
+                    task.run();
+                }
+            }
+        };
+        MODAL_QUEUE.add(once);
+        addScheduledTask.invoke(mc, once);
+        try {
+            return task.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            started.set(true);
+            task.cancel(false);
+            throw t instanceof Exception ? (Exception) t : new RuntimeException(t);
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static String activeWorldFolderSafe() {
+        try {
+            Object mc = minecraft();
+            Object srv = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) minecraftClass, mc, "field_71437_Z");
+            if (srv != null) {
+                try {
+                    Object name = srv.getClass().getMethod("func_71270_I").invoke(srv);
+                    if (name instanceof String && !((String) name).isEmpty()) {
+                        return (String) name;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            Object root = net.minecraftforge.common.DimensionManager.getCurrentSaveRootDirectory();
+            if (root instanceof File) {
+                String n = ((File) root).getName();
+                if (!n.isEmpty()) {
+                    return n;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    static File gameDirSafe() {
+        try {
+            Object mc = minecraft();
+            Object d = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) minecraftClass, mc, "field_71412_D");
+            if (d instanceof File) {
+                return (File) d;
+            }
+        } catch (Throwable ignored) {
+        }
+        return new File(".");
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static Object currentScreenSafe() {
+        try {
+            Object mc = minecraft();
+            return ObfuscationReflectionHelper.getPrivateValue(
+                (Class) minecraftClass, mc, "field_71462_r");
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static String screenNameSafe() {
+        return Telemetry.simpleClassName(currentScreenSafe());
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static boolean isInWorldSafe() {
+        try {
+            Object mc = minecraft();
+            Object world = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) minecraftClass, mc, "field_71441_e");
+            Object p = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) minecraftClass, mc, F_PLAYER);
+            return world != null && p != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static boolean isGamePausedSafe() {
+        try {
+            Object mc = minecraft();
+            Object v = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) minecraftClass, mc, "field_71445_n");
+            return Boolean.TRUE.equals(v);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static int[] displaySizeSafe() {
+        try {
+            Object mc = minecraft();
+            int w = ((Number) ObfuscationReflectionHelper.getPrivateValue(
+                (Class) minecraftClass, mc, "field_71443_c")).intValue();
+            int h = ((Number) ObfuscationReflectionHelper.getPrivateValue(
+                (Class) minecraftClass, mc, "field_71440_d")).intValue();
+            return new int[] {w, h};
+        } catch (Throwable ignored) {
+            return new int[] {0, 0};
+        }
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

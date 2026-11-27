@@ -31,6 +31,24 @@ export async function describeLauncher(launcher: Launcher): Promise<string> {
   }
 }
 
+export interface ClientTelemetry {
+  ok            : boolean
+  inWorld       : boolean
+  fmlLoaded     : boolean
+  screen        : string
+  buttons?      : string[]
+  gameplay      : string
+  ticking       : boolean
+  paused        : boolean
+  minimized     : boolean
+  focused       : boolean
+  mouseGrabbed  : boolean
+  mouseMode     : string
+  autoJoin?     : string
+  autoJoinWorld?: string
+  notice?       : string | null
+  screenshot?   : string | null
+}
 /** Outcome of a monitored launch. */
 export type MonitorOutcome
   = | 'idle' // log went quiet → game finished loading

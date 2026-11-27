@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 
 process.env.E2EE_AGENT_PORT = '6499'
 
@@ -7,12 +7,12 @@ const { createMockAgent } = await import('./mock-server.ts')
 
 let mocks: Array<{ close: () => Promise<void> }> = []
 afterEach(async () => {
-  await Promise.all(mocks.map((m) => m.close()))
+  await Promise.all(mocks.map(async m => m.close()))
   mocks = []
 })
 
 describe('agent client', () => {
-  test('execCmd normalizes slash and keeps shape', async () => {
+  it('execCmd normalizes slash and keeps shape', async () => {
     mocks.push(await createMockAgent())
     const r = await execCmd('time query daytime')
     expect(r.command).toBe('/time query daytime')
@@ -22,11 +22,16 @@ describe('agent client', () => {
     expect(typeof r.ms).toBe('number')
   })
 
-  test('state returns pos/screen/inv', async () => {
+  it('state returns pos/screen/inv and telemetry', async () => {
     mocks.push(await createMockAgent())
     const s = await state()
     expect(s.ok).toBe(true)
-    expect(typeof s.pos.x).toBe('number')
+    expect(s.inWorld).toBe(true)
+    expect(s.gameplay).toBe('ticking')
+    expect(s.mouseGrabbed).toBe(true)
+    expect(s.mouseMode).toBe('grabbed')
+    expect(s.screenshot).toContain('screen.png')
+    expect(typeof s.pos?.x).toBe('number')
     expect(typeof s.screen).toBe('string')
     expect(Array.isArray(s.inv)).toBe(true)
   })
