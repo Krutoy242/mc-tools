@@ -135,7 +135,7 @@ describe('agentLease parallel-agent isolation', () => {
     const staleTs = Date.now() - 120_000
     claimAgentLease({ gameDir: dir, isServer: false, command: 'restart --detach', gamePid: 999999, launchedAt: staleTs, owner: plain })
     writeAgentLease(dir, { ...readAgentLease(dir)!, cliPid: 999999, updatedAt: staleTs })
-    touchAgentLeaseIfOwned({ gameDir: dir, isServer: false, command: 'mc-cmd', owner: plain })
+    touchAgentLeaseIfOwned({ gameDir: dir, isServer: false, command: 'mc cmd', owner: plain })
     const afterExpiredTouch = readAgentLease(dir)!
     expect(afterExpiredTouch.gamePid).toBeNull()
     expect(afterExpiredTouch.launchedAt).toBeUndefined()

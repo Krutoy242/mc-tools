@@ -17,7 +17,7 @@ beforeAll(() => {
   PACK = mkdtempSync(join(tmpdir(), 'mctools-server-'))
   writeFileSync(join(PACK, 'relauncher.json'), JSON.stringify({
     selectedVersion: '0.6.11-alpha',
-    javaPath       : 'C:/jdk/bin/javaw.exe',
+    javaPath       : '/mock/jdk/bin/javaw.exe',
   }))
   writeFileSync(join(PACK, 'setup.yaml'), [
     'install:',

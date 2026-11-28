@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer'
-import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import process from 'node:process'
 import { dirname, join } from 'pathe'
 
@@ -119,7 +119,15 @@ export function trimAutomationLogIfOversized(
       closeSync(outFd)
       outFd = undefined
     }
-    renameSync(tmpPath, filePath)
+    try {
+      renameSync(tmpPath, filePath)
+    }
+    catch {
+      // Windows denies atomic replace if another process holds a read handle
+      // without FILE_SHARE_DELETE; copy truncated content in place instead.
+      const trimmed = readFileSync(tmpPath)
+      writeFileSync(filePath, trimmed)
+    }
     return true
   }
   finally {

@@ -4,9 +4,10 @@ import process from 'node:process'
 import { CommandLauncher } from './command.js'
 import { PrismLauncher } from './prism.js'
 
-export type { MonitorOptions, MonitorTick, ProbeOptions, ReadySignals, ReadyVerdict, WaitOptions, WaitVerdict } from './monitor.js'
-export { deathReport, extractMissingIds, hasReadyAfterDisconnect, lastFatal, probeReadyNow, queryAgentState, readCraftTweakerErrors, restartAndMonitor, scanLogErrors, sliceCurrentAttempt, stallHint, tcpOpen, waitUntilReady } from './monitor.js'
-export type { ClientTelemetry, Launcher, MonitorOutcome, MonitorResult } from './types.js'
+export type { LogFreshnessEntry, MonitorOptions, MonitorTick, ProbeOptions, ReadySignals, ReadyVerdict, WaitOptions, WaitVerdict } from './monitor.js'
+export { collectLogFreshness, deathReport, extractMissingIds, hasReadyAfterDisconnect, lastFatal, probeReadyNow, queryAgentState, readCraftTweakerErrors, restartAndMonitor, scanLogErrors, sliceCurrentAttempt, stallHint, tcpOpen, waitUntilReady } from './monitor.js'
+export { DEFAULT_TEST_WORLD, resolveWorldLaunchDescriptor, type WorldLaunchDescriptor, writeWorldDescriptor } from './prism.js'
+export type { ClientCtInfo, ClientPlayerInfo, ClientTelemetry, ClientWorldInfo, Launcher, LaunchOptions, MonitorOutcome, MonitorResult } from './types.js'
 export { describeLauncher } from './types.js'
 
 /**

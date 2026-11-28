@@ -44,9 +44,9 @@ export type LauncherConfig = z.infer<typeof LauncherConfigSchema>
 /**
  * How this pack signals "finished loading". All layers are optional and mod-
  * agnostic: the tool core only knows universal Forge/process signals; a pack
- * declares its own extra signals here (e.g. a ProbeZS auto-join line, an RMI
- * port). Absent layers are simply skipped — a bare Forge launch still works via
- * the universal "FML loaded + log quiet" fallback.
+ * declares its own extra signals here (e.g. a world-join log pattern, a
+ * companion mod TCP port). Absent layers are simply skipped — a bare Forge
+ * launch still works via the universal "FML loaded + log quiet" fallback.
  */
 export const ReadyConfigSchema = z.object({
   /** Pack-specific "fully ready" log line (regex), e.g. a world-join message. */

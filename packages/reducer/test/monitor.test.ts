@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'pathe'
 import { describe, expect, it } from 'vitest'
-import { extractMissingIds, hasReadyAfterDisconnect, lastFatal, probeReadyNow, queryAgentState, scanLogErrors, sliceCurrentAttempt, stallHint, waitUntilReady } from '../src/launcher/monitor.js'
+import { collectLogFreshness, extractMissingIds, hasReadyAfterDisconnect, lastFatal, probeReadyNow, queryAgentState, resolveWorldLaunchDescriptor, restartAndMonitor, scanLogErrors, sliceCurrentAttempt, stallHint, waitUntilReady } from '../src/launcher/index.js'
 
 function mkMc(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), 'reducer-mon-'))
@@ -40,9 +40,12 @@ describe('probeReadyNow readiness cascade', () => {
     const v = await probeReadyNow(mkMc({}), {}, fakeLauncher(null))
     expect(v.ready).toBe(false)
   })
-  it('running + universal FML-loaded → ready with zero mods (no ProbeZS/CT)', async () => {
+  it('running + universal FML-loaded at menu → ready ONLY with menuOnly (--menu), never by default', async () => {
     const dir = mkMc({ 'logs/debug.log': '[FML]: Forge Mod Loader has successfully loaded 4 mods\n' })
-    expect((await probeReadyNow(dir, {}, fakeLauncher(1))).ready).toBe(true)
+    const old = new Date(Date.now() - 12_000)
+    utimesSync(join(dir, 'logs/debug.log'), old, old)
+    expect((await probeReadyNow(dir, {}, fakeLauncher(1))).ready).toBe(false)
+    expect((await probeReadyNow(dir, {}, fakeLauncher(1), { menuOnly: true })).ready).toBe(true)
   })
   it('running but pre-FML → not ready (still booting)', async () => {
     const dir = mkMc({ 'logs/debug.log': 'booting...\n' })
@@ -136,9 +139,11 @@ describe('waitUntilReady fails fast instead of waiting out the timeout', () => {
     expect(v.reason).toMatch(/no game process appeared/)
   })
 
-  it('still returns ready when the game loads', async () => {
+  it('still returns ready when the game loads in --menu mode', async () => {
     const dir = mkMc({ 'logs/debug.log': '[FML]: Forge Mod Loader has successfully loaded 4 mods\n' })
-    const v = await waitUntilReady(dir, {}, fakeLauncher(1), opts)
+    const old = new Date(Date.now() - 12_000)
+    utimesSync(join(dir, 'logs/debug.log'), old, old)
+    const v = await waitUntilReady(dir, {}, fakeLauncher(1), { ...opts, menuOnly: true })
     expect(v.outcome).toBe('ready')
   })
 })
@@ -323,8 +328,10 @@ describe('stall reporting (a frozen boot must not read as progress)', () => {
     })
     const old = new Date(Date.now() - 60_000)
     utimesSync(join(dir1, 'logs/debug.log'), old, old)
-    const v1 = await probeReadyNow(dir1, { pattern: /joined the game/i }, fakeLauncher(1))
+    const v1 = await probeReadyNow(dir1, { pattern: /joined the game/i }, fakeLauncher(1), { menuOnly: true })
     expect(v1.ready).toBe(true)
+    const v1Strict = await probeReadyNow(dir1, { pattern: /joined the game/i }, fakeLauncher(1))
+    expect(v1Strict.ready).toBe(false)
 
     const currentLog = [
       JSON.stringify({ ts: '2026-11-27T11:00:00Z', event: 'boot', version: '0.2' }),
@@ -377,20 +384,23 @@ describe('stall reporting (a frozen boot must not read as progress)', () => {
     }
   })
 
-  it('probeReadyNow rejects GuiDownloadTerrain, stalled in-world client, and screen none', async () => {
+  it('probeReadyNow rejects GuiDownloadTerrain, stalled/settling/paused/menu client, and requires playerReady + 2s settle', async () => {
     const { createServer } = await import('node:net')
     let payload: Record<string, unknown> = {
-      ok          : true,
-      inWorld     : true,
-      fmlLoaded   : true,
-      screen      : 'GuiDownloadTerrain',
-      gameplay    : 'loading',
-      ticking     : false,
-      paused      : false,
-      minimized   : false,
-      focused     : true,
-      mouseGrabbed: false,
-      mouseMode   : 'free',
+      ok           : true,
+      inWorld      : true,
+      playerReady  : true,
+      worldSettleMs: 2500,
+      fmlLoaded    : true,
+      screen       : 'GuiDownloadTerrain',
+      gameplay     : 'loading',
+      ticking      : false,
+      paused       : false,
+      minimized    : false,
+      focused      : true,
+      mouseGrabbed : false,
+      mouseMode    : 'free',
+      pos          : { x: 0, y: 4, z: 0, yaw: 0, pitch: 0, health: 20 },
     }
     const server = createServer((socket) => {
       let buf = ''
@@ -412,10 +422,39 @@ describe('stall reporting (a frozen boot must not read as progress)', () => {
       expect(vLoad.ready).toBe(false)
       expect(vLoad.reason).toContain('loading world')
 
-      payload = { ...payload, screen: 'none', gameplay: 'stalled', ticking: false }
+      payload = { ...payload, screen: 'none', gameplay: 'stalled', ticking: false, playerReady: false }
       const vStalled = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1))
       expect(vStalled.ready).toBe(false)
       expect(vStalled.reason).toContain('stalled')
+
+      // World just loaded (< 2s settle): must NOT be ready yet.
+      payload = { ...payload, screen: 'none', gameplay: 'ticking', ticking: true, playerReady: false, worldSettleMs: 500 }
+      const vSettling = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(vSettling.ready).toBe(false)
+      expect(vSettling.reason).toContain('500/2000ms')
+
+      // Settled in world: ready (unless --menu specifically expected main menu).
+      payload = { ...payload, playerReady: true, worldSettleMs: 2500 }
+      const vReady = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(vReady.ready).toBe(true)
+      const vInWorldMenu = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1), { menuOnly: true })
+      expect(vInWorldMenu.ready).toBe(false)
+      expect(vInWorldMenu.reason).toContain('expected main menu')
+
+      // Fatal FML init screen stalls immediately instead of spinning to ceiling.
+      payload = { ...payload, inWorld: false, playerReady: false, screen: 'GuiInitErrorScreen', gameplay: 'menu' }
+      const vInitErr = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(vInitErr.ready).toBe(false)
+      expect(vInitErr.stalled).toBe(true)
+
+      // At main menu (GuiCustom) even after 12s quiet: NOT ready unless --menu!
+      payload = { ...payload, inWorld: false, playerReady: false, screen: 'GuiCustom', autoJoin: 'idle', gameplay: 'menu' }
+      const vMenuDefault = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(vMenuDefault.ready).toBe(false)
+      expect(vMenuDefault.reason).toContain('--menu')
+
+      const vMenuAllowed = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1), { menuOnly: true })
+      expect(vMenuAllowed.ready).toBe(true)
 
       payload = { ...payload, inWorld: false, screen: 'none', autoJoin: 'idle', gameplay: 'menu' }
       const vNone = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1))
@@ -425,4 +464,209 @@ describe('stall reporting (a frozen boot must not read as progress)', () => {
       server.close()
     }
   })
+
+  it('resolveWorldLaunchDescriptor honors default TEST_E2EE_FLAT, --world, --no-recreate, and --menu', () => {
+    expect(resolveWorldLaunchDescriptor()).toEqual({
+      world        : 'TEST_E2EE_FLAT',
+      recreate     : true,
+      flat         : true,
+      gameMode     : 'SURVIVAL',
+      difficulty   : 'NORMAL',
+      doMobSpawning: false,
+      menu         : false,
+    })
+    expect(resolveWorldLaunchDescriptor({ recreate: false })).toMatchObject({
+      world   : 'TEST_E2EE_FLAT',
+      recreate: false,
+      flat    : true,
+    })
+    expect(resolveWorldLaunchDescriptor({ world: 'MyRealSave' })).toMatchObject({
+      world   : 'MyRealSave',
+      recreate: false,
+      flat    : false,
+    })
+    expect(resolveWorldLaunchDescriptor({ menu: true })).toMatchObject({
+      world: null,
+      menu : true,
+    })
+  })
+
+  it('restartAndMonitor detects GuiInitErrorScreen stalled and skips closed readyPort on readyPattern', async () => {
+    const dir = mkMc({ 'logs/debug.log': '' })
+    const { writeFileSync } = await import('node:fs')
+
+    // Case 1: no agent listening on readyPort -> debug.log readyPattern resolves cleanly.
+    const rPattern = await restartAndMonitor(
+      dir,
+      {
+        name  : 'fake',
+        getPid: async () => 1,
+        launch: async () => {
+          writeFileSync(join(dir, 'logs/debug.log'), '[Server thread/INFO]: Player joined the game\n', 'utf-8')
+        },
+        kill: async () => {},
+      },
+      { readyPattern: /joined the game/i, readyPort: 6498, maxMs: 10_000 }
+    )
+    expect(rPattern.outcome).toBe('idle')
+    expect(rPattern.reached).toBe('pattern')
+
+    // Case 2: socket returns GuiInitErrorScreen even BEFORE FML_LOADED -> stalled immediately.
+    const dir2 = mkMc({ 'logs/debug.log': '' })
+    const { createServer } = await import('node:net')
+    const server = createServer((sock) => {
+      sock.on('data', () => {
+        sock.write(`${JSON.stringify({ ok: true, inWorld: false, fmlLoaded: false, screen: 'GuiInitErrorScreen', gameplay: 'menu' })}\n`)
+        sock.end()
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    try {
+      const rErr = await restartAndMonitor(
+        dir2,
+        {
+          name  : 'fake',
+          getPid: async () => 1,
+          launch: async () => {
+            writeFileSync(join(dir2, 'logs/debug.log'), '[Client thread/INFO]: Initializing mods\n', 'utf-8')
+          },
+          kill: async () => {},
+        },
+        { readyPattern: /joined the game/i, readyPort: port, menuOnly: true, maxMs: 10_000 }
+      )
+      expect(rErr.outcome).toBe('stalled')
+      expect(rErr.lastLine).toContain('GuiInitErrorScreen')
+    }
+    finally {
+      server.close()
+    }
+  }, 25_000)
+
+  it('collectLogFreshness marks 20m-old logs stale when stopped and never marks --server ready on FML_LOADED alone', async () => {
+    const dir = mkMc({ 'logs/debug.log': '[Server thread/INFO]: Forge Mod Loader has successfully loaded 4 mods\n' })
+    const oldMs = Date.now() - 20 * 60_000
+    const oldDate = new Date(oldMs)
+    utimesSync(join(dir, 'logs/debug.log'), oldDate, oldDate)
+
+    const logs = await collectLogFreshness(dir, 0, 0)
+    expect(logs.find(l => l.name === 'debug.log')?.fresh).toBe(false)
+
+    const vSrv = await probeReadyNow(
+      dir,
+      { pattern: /Done \([^)]+\)! For help/ },
+      fakeLauncher(1),
+      { isServer: true }
+    )
+    expect(vSrv.ready).toBe(false)
+    expect(vSrv.reason).toContain('waiting for server ready line')
+
+    // Case: parked at main menu (autoJoin=idle) with quiet >= quietMs stalls with --menu hint instead of timing out.
+    const dir3 = mkMc({ 'logs/debug.log': '' })
+    const { createServer } = await import('node:net')
+    const srv3 = createServer((sock) => {
+      sock.on('data', () => {
+        sock.write(`${JSON.stringify({ ok: true, inWorld: false, fmlLoaded: true, screen: 'GuiCustom', autoJoin: 'idle', gameplay: 'menu' })}\n`)
+        sock.end()
+      })
+    })
+    await new Promise<void>(resolve => srv3.listen(0, '127.0.0.1', resolve))
+    const port3 = (srv3.address() as { port: number }).port
+    try {
+      const rMenu = await restartAndMonitor(
+        dir3,
+        {
+          name  : 'fake',
+          getPid: async () => 1,
+          launch: async () => {
+            writeFileSync(join(dir3, 'logs/debug.log'), '[FML]: Forge Mod Loader has successfully loaded 4 mods\n', 'utf-8')
+          },
+          kill: async () => {},
+        },
+        { readyPattern: /joined the game/i, readyPort: port3, quietMs: 500, maxMs: 10_000 }
+      )
+      expect(rMenu.outcome).toBe('stalled')
+      expect(rMenu.lastLine).toContain('--menu')
+    }
+    finally {
+      srv3.close()
+    }
+  }, 15_000)
+
+  it('restartAndMonitor resolves --server on readyPattern even with open readyPort, and rejects client --menu in world', async () => {
+    const { createServer } = await import('node:net')
+    const srv = createServer(sock => sock.end())
+    await new Promise<void>(r => srv.listen(0, '127.0.0.1', r))
+    const port = (srv.address() as { port: number }).port
+    try {
+      const dir = mkMc({ 'logs/debug.log': '' })
+      const res = await restartAndMonitor(
+        dir,
+        {
+          name  : 'fake',
+          getPid: async () => 1,
+          launch: async () => {
+            writeFileSync(join(dir, 'logs/debug.log'), '[Server thread/INFO]: Done (1.234s)! For help, type "help"\n', 'utf-8')
+          },
+          kill: async () => {},
+        },
+        { isServer: true, readyPattern: /Done \([^)]*\)! For help/, readyPort: port, maxMs: 5000 }
+      )
+      expect(res.outcome).toBe('idle')
+      expect(res.reached).toBe('pattern')
+
+      const dirInWorld = mkMc({ 'logs/debug.log': '[Server thread/INFO]: Player joined the game\n' })
+      const vInWorldMenu = await probeReadyNow(dirInWorld, { pattern: /joined the game/i }, fakeLauncher(1), { menuOnly: true })
+      expect(vInWorldMenu.ready).toBe(false)
+      expect(vInWorldMenu.reason).toContain('--menu')
+
+      const dirInWorldMon = mkMc({ 'logs/debug.log': '' })
+      const rInWorldMenu = await restartAndMonitor(
+        dirInWorldMon,
+        {
+          name  : 'fake',
+          getPid: async () => 1,
+          launch: async () => {
+            writeFileSync(join(dirInWorldMon, 'logs/debug.log'), '[Client thread/INFO] [FML]: Forge Mod Loader has successfully loaded 4 mods\n[Server thread/INFO]: Player joined the game\n', 'utf-8')
+          },
+          kill: async () => {},
+        },
+        { menuOnly: true, readyPattern: /joined the game/i, quietMs: 200, maxMs: 5000 }
+      )
+      expect(rInWorldMenu.outcome).toBe('stalled')
+      expect(rInWorldMenu.lastLine).toContain('--menu')
+    }
+    finally {
+      srv.close()
+    }
+  }, 15_000)
+
+  it('restartAndMonitor Layer 3 stalls cleanly when reduced boot omits e2ee-agent', async () => {
+    const dirNoAgent = mkMc({ 'logs/debug.log': '' })
+    const realNow = Date.now
+    let clock = realNow()
+    Date.now = () => {
+      clock += 10_000
+      return clock
+    }
+    try {
+      const rNoAgent = await restartAndMonitor(
+        dirNoAgent,
+        {
+          name  : 'fake',
+          getPid: async () => 1,
+          launch: async () => {
+            writeFileSync(join(dirNoAgent, 'logs/debug.log'), '[Client thread/INFO] [FML]: Forge Mod Loader has successfully loaded 4 mods\n', 'utf-8')
+          },
+          kill: async () => {},
+        },
+        { readyPattern: /joined the game/i, quietMs: 200, maxMs: 600_000 }
+      )
+      expect(rNoAgent.outcome).toBe('stalled')
+      expect(rNoAgent.lastLine).toContain('e2ee-agent')
+    }
+    finally {
+      Date.now = realNow
+    }
+  }, 20_000)
 })

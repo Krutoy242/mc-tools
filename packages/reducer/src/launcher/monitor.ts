@@ -1,10 +1,10 @@
-import type { ClientTelemetry, Launcher, MonitorResult } from './types.js'
+import type { ClientTelemetry, Launcher, LaunchOptions, MonitorResult } from './types.js'
 import { Buffer } from 'node:buffer'
 import fs from 'node:fs/promises'
 import net from 'node:net'
 import process from 'node:process'
 import { StringDecoder } from 'node:string_decoder'
-import { join } from 'pathe'
+import { join, relative } from 'pathe'
 import { readAgentLease } from '../session/agentLease.js'
 import { describeLauncher } from './types.js'
 
@@ -349,27 +349,161 @@ export interface ReadySignals {
 }
 
 export interface ReadyVerdict {
-  ready     : boolean
+  ready       : boolean
   /** How readiness was (or was not) decided. */
-  reason    : string
+  reason      : string
   /** Is a game process alive at all? A dead game never becomes ready. */
-  running   : boolean
+  running     : boolean
   /** True when the boot/client is stuck on a modal/disconnect and will not become ready on its own. */
-  stalled?  : boolean
+  stalled?    : boolean
+  /** Crash report / last FATAL block when an init-error screen or fatal state is detected. */
+  diagnostics?: string
   /** Live telemetry from e2ee-agent when available. */
-  telemetry?: ClientTelemetry
+  telemetry?  : ClientTelemetry
 }
 
 export interface ProbeOptions {
   isServer?: boolean
   shot?    : boolean
+  /** Return ready at the main menu (only when the caller explicitly passes --menu). */
+  menuOnly?: boolean
+}
+
+export interface LogFreshnessEntry {
+  name     : string
+  relPath  : string
+  exists   : boolean
+  fresh    : boolean
+  mtimeMs  : number
+  ageMs    : number
+  sizeBytes: number
+  errors?  : number
+  warnings?: number
+}
+
+/** Summarize freshness and error/warning counts for the pack's automation & game logs. */
+export async function collectLogFreshness(mcDir: string, launchAt = 0, bootAtMs = 0): Promise<LogFreshnessEntry[]> {
+  const now = Date.now()
+  const anchorMs = launchAt > 0
+    ? launchAt
+    : (bootAtMs > 0 ? bootAtMs - 10_000 : now - 15 * 60_000)
+
+  const targets: Array<{ name: string, relPath: string, countLevels?: boolean }> = [
+    { name: 'debug.log', relPath: 'logs/debug.log', countLevels: true },
+    { name: 'latest.log', relPath: 'logs/latest.log' },
+    { name: 'crafttweaker.log', relPath: 'crafttweaker.log', countLevels: true },
+    { name: 'e2ee-agent.jsonl', relPath: 'logs/e2ee-agent.jsonl' },
+    { name: 'reducer-agent.jsonl', relPath: 'logs/reducer-agent.jsonl' },
+  ]
+
+  const newestCrash = await findNewestCrashReport(mcDir, 0)
+  if (newestCrash) {
+    targets.push({ name: 'crash-report', relPath: relative(mcDir, newestCrash) })
+  }
+
+  const out: LogFreshnessEntry[] = []
+  for (const t of targets) {
+    const full = join(mcDir, t.relPath)
+    const st = await fs.stat(full).catch(() => null)
+    if (!st) {
+      out.push({ name: t.name, relPath: t.relPath, exists: false, fresh: false, mtimeMs: 0, ageMs: 0, sizeBytes: 0 })
+      continue
+    }
+    const entry: LogFreshnessEntry = {
+      name     : t.name,
+      relPath  : t.relPath,
+      exists   : true,
+      fresh    : anchorMs > 0 ? st.mtimeMs >= anchorMs : true,
+      mtimeMs  : st.mtimeMs,
+      ageMs    : Math.max(0, now - st.mtimeMs),
+      sizeBytes: st.size,
+    }
+    if (t.countLevels) {
+      const slice = st.size <= 4 * 1024 * 1024 ? await fs.readFile(full, 'utf8').catch(() => '') : await tailText(full, 2 * 1024 * 1024)
+      let errors = 0
+      let warnings = 0
+      for (const line of slice.split('\n')) {
+        if (/\[(?:ERROR|FATAL)\]|\/(?:ERROR|FATAL)\]/.test(line)) errors++
+        else if (/\[WARNING\]|\/WARN\]/.test(line)) warnings++
+      }
+      entry.errors = errors
+      entry.warnings = warnings
+    }
+    out.push(entry)
+  }
+  return out
+}
+
+function evaluateAgentTelemetry(
+  st: ClientTelemetry,
+  opts: { menuOnly?: boolean, hasPattern?: boolean }
+): { ready: boolean, stalled?: boolean, reason: string } {
+  if (st.screen === 'GuiInitErrorScreen' || st.screen === 'GuiMemoryErrorScreen' || st.screen === 'GuiErrorScreen' || st.screen === 'GuiFatalError') {
+    return { ready: false, stalled: true, reason: `Minecraft initialization failed at ${st.screen}` }
+  }
+  if (st.screen === 'GuiConfirmation' || st.screen === 'GuiNotification') {
+    const msg = st.notice ? ` — ${st.notice.replace(/\s+/g, ' ').slice(0, 140)}` : ''
+    return { ready: false, stalled: true, reason: `stalled at ${st.screen}${msg}` }
+  }
+  if (st.screen === 'GuiDisconnected') {
+    return { ready: false, stalled: true, reason: 'client disconnected (GuiDisconnected)' }
+  }
+  if (LOADING_SCREENS.has(st.screen)) {
+    return { ready: false, reason: `loading world (${st.screen})` }
+  }
+  if (st.inWorld) {
+    if (opts.menuOnly) {
+      const worldTag = st.world?.folder ? ` (${st.world.folder})` : ''
+      return { ready: false, stalled: true, reason: `in world${worldTag} — expected main menu (--menu)` }
+    }
+    if (st.screen === 'GuiGameOver') {
+      return { ready: false, stalled: true, reason: 'player is dead (GuiGameOver)' }
+    }
+    if (st.paused || st.screen === 'GuiIngameMenu') {
+      return { ready: false, reason: `in world but paused (${st.screen})` }
+    }
+    if (st.gameplay === 'stalled' || st.syncStalled) {
+      return { ready: false, reason: `in world but client thread stalled (${st.screen})` }
+    }
+    if (st.playerReady === false) {
+      const settle = st.worldSettleMs ?? 0
+      return {
+        ready : false,
+        reason: settle < 2000 ? `world loaded, settling (${settle}/2000ms)` : `in world but player/server not ready (${st.gameplay}, screen=${st.screen})`,
+      }
+    }
+    if (st.playerReady === undefined && !st.pos && !st.player) {
+      return { ready: false, reason: 'in world but player snapshot unavailable' }
+    }
+    const worldTag = st.world?.folder ? ` ${st.world.folder}` : ''
+    const playerTag = st.player?.name ? `, player=${st.player.name}` : ''
+    return { ready: true, reason: `in world${worldTag} (${st.gameplay}${playerTag}, mouse=${st.mouseMode})` }
+  }
+  if (st.fmlLoaded) {
+    if (opts.menuOnly) {
+      if (st.screen === 'none') {
+        return { ready: false, reason: 'mods loaded (FML) — waiting for menu' }
+      }
+      return { ready: true, reason: `mods loaded (FML), at main menu (${st.screen})` }
+    }
+    if (st.autoJoin === 'pending' || st.autoJoin === 'joining') {
+      return { ready: false, reason: `auto-joining world${st.autoJoinWorld ? ` ${st.autoJoinWorld}` : ''} (${st.autoJoin})` }
+    }
+    if (st.autoJoin === 'failed' && opts.hasPattern !== false) {
+      return { ready: false, stalled: true, reason: `auto-join failed at ${st.screen}` }
+    }
+    if (st.screen === 'none') {
+      return { ready: false, reason: 'mods loaded (FML) — waiting for menu' }
+    }
+    return { ready: false, reason: `at main menu (${st.screen}) — world not loaded (pass --menu if you specifically want the main menu)` }
+  }
+  return { ready: false, reason: `still loading (${st.gameplay}, screen=${st.screen})` }
 }
 
 /**
  * Judge whether the game is loaded & ready *right now*, from current state only
- * (no launch). Cascade, most-authoritative first; every mod-specific layer is
- * optional and skipped when unconfigured/unmet, falling back to the universal
- * "process alive + FML loaded" signal.
+ * (no launch). Requires world loaded + player alive & settled (>= 2s) unless
+ * `opts.menuOnly` (--menu) is explicitly set.
  */
 export async function probeReadyNow(
   mcDir   : string,
@@ -378,7 +512,10 @@ export async function probeReadyNow(
   opts    : ProbeOptions = {}
 ): Promise<ReadyVerdict> {
   const pid = await launcher.getPid()
-  if (!pid) return { ready: false, running: false, reason: 'game is not running' }
+  const preSt = !pid && !opts.isServer && signals.port
+    ? await queryAgentState(signals.port, 1500, opts.shot ?? false)
+    : null
+  if (!pid && !preSt) return { ready: false, running: false, reason: 'game is not running' }
 
   const lease = readAgentLease(mcDir)
   const launchAt = lease?.launchedAt ?? 0
@@ -387,41 +524,19 @@ export async function probeReadyNow(
   const quiet = dbgMtime > 0 ? Math.max(0, Date.now() - dbgMtime) : 0
 
   if (!opts.isServer && signals.port) {
-    const st = await queryAgentState(signals.port, 1500, opts.shot ?? false)
+    const st = preSt ?? await queryAgentState(signals.port, 1500, opts.shot ?? false)
     if (st) {
-      if (st.screen === 'GuiConfirmation' || st.screen === 'GuiNotification') {
-        const msg = st.notice ? ` — ${st.notice.replace(/\s+/g, ' ').slice(0, 140)}` : ''
-        return { ready: false, running: true, stalled: true, reason: `stalled at ${st.screen}${msg}`, telemetry: st }
+      const ev = evaluateAgentTelemetry(st, { menuOnly: opts.menuOnly, hasPattern: Boolean(signals.pattern) })
+      return {
+        ready  : ev.ready,
+        running: true,
+        ...ev.stalled ? { stalled: true } : {},
+        ...st.screen === 'GuiInitErrorScreen' || st.screen === 'GuiMemoryErrorScreen' || st.screen === 'GuiErrorScreen' || st.screen === 'GuiFatalError'
+          ? { diagnostics: await deathReport(mcDir, launchAt) ?? undefined }
+          : {},
+        reason   : ev.reason,
+        telemetry: st,
       }
-      if (st.screen === 'GuiDisconnected') {
-        return { ready: false, running: true, stalled: true, reason: 'client disconnected (GuiDisconnected)', telemetry: st }
-      }
-      if (LOADING_SCREENS.has(st.screen)) {
-        return { ready: false, running: true, reason: `loading world (${st.screen})`, telemetry: st }
-      }
-      if (st.inWorld) {
-        if (st.gameplay === 'stalled') {
-          return { ready: false, running: true, reason: `in world but client thread stalled (${st.screen})`, telemetry: st }
-        }
-        return { ready: true, running: true, reason: `in world (${st.gameplay}, mouse=${st.mouseMode})`, telemetry: st }
-      }
-      if (st.fmlLoaded) {
-        if (st.autoJoin === 'pending' || st.autoJoin === 'joining') {
-          return { ready: false, running: true, reason: `auto-joining world${st.autoJoinWorld ? ` ${st.autoJoinWorld}` : ''} (${st.autoJoin})`, telemetry: st }
-        }
-        if (st.autoJoin === 'failed' && signals.pattern) {
-          return { ready: false, running: true, stalled: true, reason: `auto-join failed at ${st.screen}`, telemetry: st }
-        }
-        if (st.screen === 'none') {
-          return { ready: false, running: true, reason: 'mods loaded (FML) — waiting for menu', telemetry: st }
-        }
-        const logFreshForLaunch = launchAt <= 0 || dbgMtime >= launchAt
-        if (!signals.pattern || (logFreshForLaunch && quiet >= DEFAULT_QUIET_MS)) {
-          return { ready: true, running: true, reason: `mods loaded (FML), at ${st.screen}`, telemetry: st }
-        }
-        return { ready: false, running: true, reason: 'mods loaded (FML) — joining/loading world', telemetry: st }
-      }
-      return { ready: false, running: true, reason: `still loading (${st.gameplay}, screen=${st.screen})`, telemetry: st }
     }
   }
 
@@ -433,13 +548,6 @@ export async function probeReadyNow(
 
   const tail = await tailText(dbgPath, 256 * 1024)
   const readyInLog = Boolean(signals.pattern && hasReadyAfterDisconnect(tail, signals.pattern))
-  // A blank window with a dead log while the ready line never came: the boot
-  // is parked on the missing-registry-entries confirmation, not loaded. An
-  // open ready port must not overrule this — the port binds at mod init,
-  // long before the world finishes (or stalls) loading. The missing-mod lines
-  // come before the registry-dump spam, so they often sit outside the small
-  // tail above — search a wider window (sliced to current attempt) before the
-  // FML_LOADED fallback can fire at quiet >= 8s.
   if (signals.pattern && !readyInLog && quiet >= DEFAULT_QUIET_MS) {
     const wide = sliceCurrentAttempt(await tailText(dbgPath, 2 * 1024 * 1024), signals.pattern)
     if (MISSING_MODS_RE.test(wide)) {
@@ -454,13 +562,40 @@ export async function probeReadyNow(
       }
     }
   }
-  if (!signals.pattern && signals.port && await tcpOpen(signals.port)) return { ready: true, running: true, reason: `port ${signals.port} is accepting connections` }
-  if (readyInLog) return { ready: true, running: true, reason: 'ready line present in debug.log' }
-  if (FML_LOADED.test(tail)) {
-    if (signals.pattern && quiet < DEFAULT_QUIET_MS) {
-      return { ready: false, running: true, reason: 'mods loaded (FML) — joining/loading world' }
+  if (opts.isServer && !signals.pattern && signals.port && await tcpOpen(signals.port)) {
+    return { ready: true, running: true, reason: `port ${signals.port} is accepting connections` }
+  }
+  if (readyInLog) {
+    if (!opts.isServer && opts.menuOnly) {
+      return { ready: false, running: true, reason: 'in world (debug.log) — expected main menu (--menu)' }
     }
-    return { ready: true, running: true, reason: 'mods loaded (FML), at main menu' }
+    // When a client agent port is configured and actually bound, prefer waiting until the socket
+    // confirms world+player+2s settle (if e2ee-agent is disabled in --only mode, accept readyInLog).
+    if (!opts.isServer && signals.port && await tcpOpen(signals.port, '127.0.0.1', 300)) {
+      return { ready: false, running: true, reason: 'joined world in log — waiting for e2ee-agent world/player readiness' }
+    }
+    return { ready: true, running: true, reason: 'ready line present in debug.log' }
+  }
+  if (FML_LOADED.test(tail)) {
+    if (opts.isServer) {
+      if (signals.pattern) {
+        return { ready: false, running: true, reason: 'mods loaded (FML) — waiting for server ready line' }
+      }
+      return { ready: true, running: true, reason: 'mods loaded (FML), server ready' }
+    }
+    if (opts.menuOnly) {
+      if (quiet < DEFAULT_QUIET_MS) {
+        return { ready: false, running: true, reason: 'mods loaded (FML) — settling main menu' }
+      }
+      return { ready: true, running: true, reason: 'mods loaded (FML), at main menu' }
+    }
+    return {
+      ready  : false,
+      running: true,
+      reason : quiet < DEFAULT_QUIET_MS
+        ? 'mods loaded (FML) — joining/loading world'
+        : 'at main menu — world not loaded (pass --menu if you specifically want the main menu)',
+    }
   }
   // Alive but pre-FML. Say whether it is *moving*: a silent debug.log is the only
   // way to tell a wedged boot from a slow one, and both look "still loading".
@@ -487,6 +622,7 @@ export interface WaitOptions {
   since?   : number
   isServer?: boolean
   shot?    : boolean
+  menuOnly?: boolean
   onPoll?  : (verdict: ReadyVerdict, elapsed: number) => void
 }
 
@@ -518,7 +654,7 @@ export async function waitUntilReady(
   let misses = 0
 
   for (;;) {
-    const verdict = await probeReadyNow(mcDir, signals, launcher, { isServer: opts.isServer, shot: false })
+    const verdict = await probeReadyNow(mcDir, signals, launcher, { isServer: opts.isServer, shot: false, menuOnly: opts.menuOnly })
     const elapsed = Date.now() - start
     if (verdict.ready) {
       if (opts.shot && !opts.isServer && signals.port) {
@@ -655,7 +791,13 @@ export interface MonitorOptions {
   maxMs?       : number
   launchMs?    : number
   /** Invoked right before launcher.launch() with the pre-launch epoch timestamp. */
-  onLaunched?  : (launchTs: number) => void
+  onLaunched?  : (launchTs: number) => void | Promise<void>
+  /** Options forwarded to `launcher.launch(opts)`. */
+  launchOpts?  : LaunchOptions
+  /** Return `idle` at the main menu (only when `--menu` is explicitly set). */
+  menuOnly?    : boolean
+  /** True when monitoring a dedicated server rather than the client. */
+  isServer?    : boolean
   /** Diagnostic sink (stderr). */
   log?         : (msg: string) => void
 }
@@ -693,8 +835,8 @@ export async function restartAndMonitor(
   await sleep(3000) // let the OS release file handles before relaunch
 
   const launchTs = Date.now()
-  opts.onLaunched?.(launchTs)
-  await launcher.launch()
+  await opts.onLaunched?.(launchTs)
+  await launcher.launch(opts.launchOpts)
   log(`launched via ${launcher.name}: ${await describeLauncher(launcher)}`)
 
   const debugTail = createTail(initialDbg)
@@ -709,9 +851,11 @@ export async function restartAndMonitor(
   let lastPortProbe = 0
   let fmlAt = 0 // when FML finished loading mods (0 = not yet)
   let portAt = 0 // when the ready port first accepted connections (0 = not yet)
+  let worldJoinedSeen = false
   let missingModsSeen = false // this boot's world needs mods the set lacks
   let missingLine = '' // last such line — doubles as the stall diagnosis
   let autoJoining = false
+  let lastSt: ClientTelemetry | null = null
   let misses = 0 // consecutive health checks that found no process
   let crashed = false
   let crashSummary: string | undefined
@@ -737,7 +881,14 @@ export async function restartAndMonitor(
         const hits = newDebug.filter(l => MISSING_MODS_RE.test(l))
         missingLine = hits[hits.length - 1]
       }
-      if (readyPattern && readyPattern.test(text)) return { outcome: 'idle', reached: 'pattern', pid: await resolvePid() }
+      if (readyPattern && readyPattern.test(text)) {
+        worldJoinedSeen = true
+        if (opts.isServer || !opts.menuOnly) {
+          if (opts.isServer || !readyPort || !await tcpOpen(readyPort, '127.0.0.1', 300)) {
+            return { outcome: 'idle', reached: 'pattern', pid: await resolvePid() }
+          }
+        }
+      }
       if (!fmlAt && FML_LOADED.test(text)) fmlAt = now
     }
     const newCt = await readNewLines(ct, ctTail)
@@ -761,43 +912,55 @@ export async function restartAndMonitor(
 
     if (crashed) return { outcome: 'crash', pid: pid ?? undefined, crashSummary }
 
-    // Layer 2: a pack-declared port started accepting connections (mods finished first).
-    // While the pack's ready line is still pending this is a waypoint, not the
-    // destination: the port binds at mod init, so ending here reports LOAD on a
-    // boot that later wedges mid world-load behind a blank window.
-    if (readyPort && fmlAt && now - lastPortProbe >= PORT_PROBE_MS) {
+    // Layer 2: poll e2ee-agent telemetry on a client port even before FML_LOADED (so
+    // early GuiInitErrorScreen / GuiErrorScreen fast-fail without waiting), or once
+    // FML has loaded on a server without a readyPattern.
+    if (readyPort && (!opts.isServer || fmlAt) && now - lastPortProbe >= PORT_PROBE_MS) {
       lastPortProbe = now
-      if (readyPattern) {
+      if (!opts.isServer) {
         const st = await queryAgentState(readyPort, 1000, false)
         if (st) {
+          lastSt = st
           autoJoining = st.autoJoin === 'pending' || st.autoJoin === 'joining' || LOADING_SCREENS.has(st.screen) || (!st.inWorld && st.screen === 'none')
-          if (st.screen === 'GuiConfirmation' || st.screen === 'GuiNotification' || st.screen === 'GuiDisconnected' || st.autoJoin === 'failed') {
-            return { outcome: 'stalled', pid: await resolvePid(), lastLine: st.notice || st.screen || missingLine }
+          const ev = evaluateAgentTelemetry(st, { menuOnly: opts.menuOnly, hasPattern: Boolean(readyPattern) })
+          if (ev.stalled) {
+            return { outcome: 'stalled', pid: await resolvePid(), lastLine: ev.reason }
           }
-          if (st.inWorld && !LOADING_SCREENS.has(st.screen) && st.gameplay !== 'stalled') {
-            return { outcome: 'idle', reached: 'pattern', pid: await resolvePid() }
+          if (ev.ready) {
+            return { outcome: 'idle', reached: st.inWorld ? 'pattern' : 'menu', pid: await resolvePid() }
           }
           if (!portAt) {
             portAt = now
-            log(`ready port ${readyPort} open (${st.screen}) — still waiting for world`)
+            log(`ready port ${readyPort} open (${st.screen}) — ${ev.reason}`)
           }
         }
         else if (await tcpOpen(readyPort) && !portAt) {
           portAt = now
-          log(`ready port ${readyPort} open — still waiting for the ready line`)
+          log(`ready port ${readyPort} open — still waiting for world+player`)
         }
       }
-      else if (await tcpOpen(readyPort)) {
+      else if ((opts.menuOnly || !readyPattern) && await tcpOpen(readyPort)) {
         return { outcome: 'idle', reached: 'port', pid: await resolvePid() }
       }
     }
 
-    // Layer 3 (universal): FML loaded and the log has been quiet since — main menu,
-    // no world was auto-joined. Works for a bare Forge launch with zero mods.
-    // Suppressed while the ready line is pending and the log already showed
-    // missing mods: that combination is the confirm screen, not a menu.
+    // Layer 3 (menu fallback): allowed only when --menu is set on client, or for servers without readyPattern.
     if (fmlAt && now - lastChange >= quietMs && !(missingModsSeen && readyPattern) && !autoJoining) {
-      return { outcome: 'idle', reached: 'menu', pid: await resolvePid() }
+      if (!opts.isServer && opts.menuOnly && worldJoinedSeen) {
+        return { outcome: 'stalled', pid: await resolvePid(), lastLine: 'in world (debug.log) — expected main menu (--menu)' }
+      }
+      if (opts.menuOnly || (opts.isServer && !readyPattern)) {
+        return { outcome: 'idle', reached: 'menu', pid: await resolvePid() }
+      }
+      if (!opts.isServer && lastSt && lastSt.fmlLoaded && !lastSt.inWorld && lastSt.screen !== 'none' && (lastSt.autoJoin === 'idle' || lastSt.autoJoin === undefined)) {
+        return { outcome: 'stalled', pid: await resolvePid(), lastLine: `at main menu (${lastSt.screen}) — world not loaded (pass --menu if you specifically want the main menu)` }
+      }
+      if (!opts.isServer && !opts.menuOnly && !readyPattern) {
+        return { outcome: 'stalled', pid: await resolvePid(), lastLine: 'at main menu — world not loaded (pass --menu if you specifically want the main menu)' }
+      }
+      if (!opts.isServer && !opts.menuOnly && !lastSt && !worldJoinedSeen && !missingModsSeen && now - lastChange >= Math.max(quietMs, STALL_MS)) {
+        return { outcome: 'stalled', pid: await resolvePid(), lastLine: 'at main menu (no e2ee-agent / world not loaded — include e2ee-agent or pass --menu)' }
+      }
     }
 
     // Confirmed stall, fail fast: the world needs mods this set lacks, so the

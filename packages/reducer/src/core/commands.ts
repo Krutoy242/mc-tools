@@ -1,19 +1,19 @@
 import type { Capability, ReadyConfig } from '../config.js'
-import type { ClientTelemetry } from '../launcher/index.js'
+import type { ClientTelemetry, LaunchOptions } from '../launcher/index.js'
 import type { Mod } from '../Mod.js'
 import type { ActionKind, ActionPlan } from './modActions.js'
 import type { Target } from './target.js'
 import { openSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import process from 'node:process'
 import consola from 'consola'
+import { join } from 'pathe'
 import { runAutoBinary } from '../binary/auto.js'
 import { loadConditions } from '../binary/conditions.js'
 import { validateConditions } from '../binary/validate.js'
-import { describeLauncher, probeReadyNow, restartAndMonitor, scanLogErrors, stallHint, waitUntilReady } from '../launcher/index.js'
+import { collectLogFreshness, describeLauncher, probeReadyNow, resolveWorldLaunchDescriptor, restartAndMonitor, scanLogErrors, stallHint, waitUntilReady, writeWorldDescriptor } from '../launcher/index.js'
 import { placeGameWindow } from '../launcher/place-window.js'
-import { claimAgentLease, clearAgentLeaseIfAllowed, inspectAgentLease, touchAgentLeaseIfOwned } from '../session/agentLease.js'
+import { claimAgentLease, clearAgentLeaseIfAllowed, inspectAgentLease, readAgentLease, touchAgentLeaseIfOwned } from '../session/agentLease.js'
 import {
   clearSession,
   readSession,
@@ -22,6 +22,7 @@ import {
 } from '../session/lock.js'
 import { appendAutomationLog } from './automationLog.js'
 import { formatFind } from './find.js'
+import { humanSize } from './format.js'
 import { applyPlan, computeAction, computeCombined, isConflict } from './modActions.js'
 import { ensurePatchCheckForBoot, restorePatchCheckFlag } from './patchCheck.js'
 import { resolveMod, resolveMods } from './resolve.js'
@@ -132,8 +133,22 @@ function probeSignals(ready: ReadyConfig) {
 function formatTelemetryLines(t?: ClientTelemetry): string[] {
   if (!t) return []
   const lines = [
-    `CLIENT  gameplay=${t.gameplay} · screen=${t.screen} · mouse=${t.mouseMode} (grabbed=${t.mouseGrabbed}) · ticking=${t.ticking} · paused=${t.paused} · minimized=${t.minimized} · screenshot=${t.screenshot ?? 'none'}`,
+    `CLIENT  gameplay=${t.gameplay} · screen=${t.screen} · mouse=${t.mouseMode} (grabbed=${t.mouseGrabbed}) · ticking=${t.ticking} · paused=${t.paused} · minimized=${t.minimized}${t.screenshot ? ` · screenshot=${t.screenshot}` : ''}`,
   ]
+  if (t.version || t.bootId) {
+    const up = t.uptimeMs != null ? ` · uptime=${fmtSec(t.uptimeMs)}` : ''
+    lines.push(`AGENT   reachable=true · version=${t.version ?? '?'} · boot=${t.bootId ?? '?'}${up} · playerReady=${t.playerReady ?? 'unknown'} · settle=${t.worldSettleMs ?? 0}ms`)
+  }
+  if (t.world) {
+    lines.push(`WORLD   folder=${t.world.folder} · dim=${t.world.dimension} · type=${t.world.worldType ?? '?'} · mode=${t.world.gameMode ?? '?'} · diff=${t.world.difficulty ?? '?'} · doMobSpawning=${t.world.doMobSpawning ?? '?'}`)
+  }
+  if (t.player) {
+    lines.push(`PLAYER  name=${t.player.name ?? '?'} · alive=${t.player.alive} · hp=${t.player.health.toFixed(1)} · pos=${t.player.x.toFixed(2)},${t.player.y.toFixed(2)},${t.player.z.toFixed(2)} · yaw=${t.player.yaw.toFixed(1)} · pitch=${t.player.pitch.toFixed(1)}`)
+  }
+  if (t.crafttweaker) {
+    const ct = t.crafttweaker
+    lines.push(`CT/ZU   crafttweaker=${ct.crafttweakerLoaded} · zenutils=${ct.zenutilsLoaded} · logErrors=${ct.logErrors ?? '?'} · logWarnings=${ct.logWarnings ?? '?'}`)
+  }
   if (t.notice) lines.push(`NOTICE  ${t.notice}`)
   return lines
 }
@@ -309,6 +324,12 @@ export interface RestartInput {
   reinstall?: boolean
   /** Override another active agent's ownership lock. */
   force?    : boolean
+  /** Explicit world folder to join (defaults to ephemeral TEST_E2EE_FLAT). */
+  world?    : string
+  /** Recreate TEST_* worlds from scratch (default true; pass --no-recreate to keep). */
+  recreate? : boolean
+  /** Stay at main menu without auto-joining a world, and treat menu as ready. */
+  menu?     : boolean
 }
 
 export async function runRestart(input: RestartInput): Promise<number> {
@@ -413,6 +434,11 @@ export async function runRestart(input: RestartInput): Promise<number> {
 
   const launcher = target.launcher
   const signals = readySignals(target.ready)
+  const launchOpts: LaunchOptions = {
+    world   : input.world,
+    recreate: input.recreate,
+    menu    : input.menu,
+  }
 
   // ----- detached restart: launch and return fast, caller polls `reducer ready` -----
   if (input.detach) {
@@ -423,15 +449,22 @@ export async function runRestart(input: RestartInput): Promise<number> {
       consola.log(`killed existing ${launcher.name} PID ${existing}`)
     }
     await sleep(3000) // let the OS release file handles before relaunch
+    if (!target.isServer) {
+      await writeWorldDescriptor(target.gameDir, resolveWorldLaunchDescriptor(launchOpts))
+    }
     const launchTs = Date.now()
     claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart --detach', gamePid: null, launchedAt: launchTs, fresh: true })
-    await launcher.launch()
-    const launchedPid = await launcher.getPid().catch(() => null)
+    await launcher.launch(launchOpts)
+    let launchedPid = await launcher.getPid().catch(() => null)
+    for (let waited = 0; !launchedPid && waited < 2000; waited += 500) {
+      await sleep(500)
+      launchedPid = await launcher.getPid().catch(() => null)
+    }
     claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart --detach', gamePid: launchedPid, launchedAt: launchTs })
-    appendAutomationLog(target.gameDir, 'restart_launch', { isServer: target.isServer, detach: true, pid: launchedPid })
+    appendAutomationLog(target.gameDir, 'restart_launch', { isServer: target.isServer, detach: true, pid: launchedPid, ...launchOpts })
     if (!target.isServer) kickPlaceWindow(true, launchedPid ?? undefined)
     if (patch.flipped) kickPatchCheckRestore(target.gameDir)
-    consola.success(`launched via ${launcher.name}: ${await describeLauncher(launcher)}. Poll with \`reducer ready\` (or \`reducer ready --wait\`).`)
+    consola.success(`launched via ${launcher.name}: ${await describeLauncher(launcher)}. Poll with \`reducer ready${input.menu ? ' --menu' : ''}\` (or \`reducer ready --wait${input.menu ? ' --menu' : ''}\`).`)
     return 0
   }
 
@@ -453,7 +486,15 @@ export async function runRestart(input: RestartInput): Promise<number> {
   let hinted = false
   const result = await restartAndMonitor(target.gameDir, launcher, {
     ...signals,
-    onLaunched: launchTs => claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart', gamePid: null, launchedAt: launchTs }),
+    isServer  : target.isServer,
+    launchOpts,
+    menuOnly  : input.menu,
+    onLaunched: async (launchTs) => {
+      if (!target.isServer) {
+        await writeWorldDescriptor(target.gameDir, resolveWorldLaunchDescriptor(launchOpts))
+      }
+      claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart', gamePid: null, launchedAt: launchTs })
+    },
     log       : m => consola.log(m),
     onProgress: ({ elapsed, lastLine, stalledMs }) => {
       kickPlacerOnce()
@@ -543,6 +584,8 @@ export interface ReadyInput {
   timeout: number
   /** Ask about the pack's dedicated server instead of its client. */
   server?: boolean
+  /** Consider main menu ready (without requiring a loaded world). */
+  menu?  : boolean
 }
 
 /** Answer "is the game loaded & ready for commands right now?" — mod-agnostic. */
@@ -555,12 +598,12 @@ export async function runReady(input: ReadyInput): Promise<number> {
   const { liveGamePid } = await guardParallelAgent(target, input.wait ? 'ready --wait' : 'ready', { mutating: false })
 
   if (!input.wait) {
-    const v = await probeReadyNow(target.gameDir, signals, launcher, { isServer: target.isServer, shot: !target.isServer })
+    const v = await probeReadyNow(target.gameDir, signals, launcher, { isServer: target.isServer, shot: false, menuOnly: input.menu })
     if (v.ready) consola.success(`ready ✔ ${v.reason}`)
     else consola.warn(`not ready ✗ ${v.reason}`)
     for (const line of formatTelemetryLines(v.telemetry)) out(line)
     if (v.running) touchAgentLeaseIfOwned({ gameDir: target.gameDir, isServer: target.isServer, command: 'ready', gamePid: liveGamePid })
-    appendAutomationLog(target.gameDir, 'ready', { isServer: target.isServer, wait: false, ready: v.ready, running: v.running, reason: v.reason })
+    appendAutomationLog(target.gameDir, 'ready', { isServer: target.isServer, wait: false, menu: Boolean(input.menu), ready: v.ready, running: v.running, reason: v.reason })
     return v.ready ? 0 : 1
   }
 
@@ -569,9 +612,10 @@ export async function runReady(input: ReadyInput): Promise<number> {
     // The boot that precedes this call is the only one that can be blamed.
     since    : Date.now() - 60_000,
     isServer : target.isServer,
-    shot     : !target.isServer,
+    shot     : false,
+    menuOnly : input.menu,
   })
-  appendAutomationLog(target.gameDir, 'ready', { isServer: target.isServer, wait: true, outcome: v.outcome, ready: v.ready, reason: v.reason })
+  appendAutomationLog(target.gameDir, 'ready', { isServer: target.isServer, wait: true, menu: Boolean(input.menu), outcome: v.outcome, ready: v.ready, reason: v.reason })
   if (v.outcome === 'ready') {
     consola.success(`ready ✔ ${v.reason}`)
     for (const line of formatTelemetryLines(v.telemetry)) out(line)
@@ -584,6 +628,7 @@ export async function runReady(input: ReadyInput): Promise<number> {
     const pid = await launcher.getPid().catch(() => null)
     touchAgentLeaseIfOwned({ gameDir: target.gameDir, isServer: target.isServer, command: 'ready --wait', gamePid: pid })
     consola.error(`LOAD ✗ ${v.reason} — not waiting out the timeout.`)
+    if (v.diagnostics) process.stderr.write(`${v.diagnostics}\n`)
     return 1
   }
   if (v.outcome === 'dead') {
@@ -648,13 +693,29 @@ export async function runFind(input: FindInput): Promise<number> {
 export async function runStatus(mcPath: string, server = false): Promise<number> {
   const target = await openTarget({ mcPath, server, provision: true })
   reportProvision(target)
-  await guardParallelAgent(target, 'status', { mutating: false })
+  const { liveGamePid } = await guardParallelAgent(target, 'status', { mutating: false })
   const runtime = await rosterOf(target)
   // Lead with liveness so "what's happening right now" is the first line.
   const launcher = target.launcher
-  const v = await probeReadyNow(target.gameDir, probeSignals(target.ready), launcher, { isServer: target.isServer, shot: !target.isServer })
-  out(`GAME  ${v.ready ? 'ready' : 'not ready'} — ${v.reason}`)
+  const v = await probeReadyNow(target.gameDir, probeSignals(target.ready), launcher, { isServer: target.isServer, shot: false })
+  const pidPart = v.running && liveGamePid ? ` · pid=${liveGamePid}` : ''
+  out(`GAME    ${v.ready ? 'ready' : 'not ready'}${pidPart} — ${v.reason}`)
+  if (!v.telemetry && !target.isServer) {
+    out(`AGENT   reachable=false (port=${target.ready.tcpPort ?? 'none'})`)
+  }
   for (const line of formatTelemetryLines(v.telemetry)) out(line)
+  const launchAt = readAgentLease(target.gameDir)?.launchedAt ?? 0
+  const bootAtMs = v.telemetry?.uptimeMs ? Date.now() - v.telemetry.uptimeMs : 0
+  const logs = await collectLogFreshness(target.gameDir, launchAt, bootAtMs)
+  for (const l of logs) {
+    if (!l.exists) {
+      out(`LOG     ${l.name.padEnd(20)} missing`)
+      continue
+    }
+    const status = l.fresh ? 'fresh' : 'stale'
+    const errs = l.errors != null ? ` · errors=${l.errors} · warnings=${l.warnings ?? 0}` : ''
+    out(`LOG     ${l.name.padEnd(20)} ${status.padEnd(5)} · age=${fmtSec(l.ageMs)} · size=${humanSize(l.sizeBytes)}${errs}`)
+  }
   appendAutomationLog(target.gameDir, 'status', { isServer: target.isServer, ready: v.ready, running: v.running, reason: v.reason })
   out(summarizeRoster(runtime.mods))
   warnLostCapabilities(runtime.mods, target.capabilities)

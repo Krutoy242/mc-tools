@@ -4,6 +4,12 @@
  * modpack can override it via `reducer.config` so the published package is not
  * hard-wired to one launcher.
  */
+export interface LaunchOptions {
+  world?   : string
+  recreate?: boolean
+  menu?    : boolean
+}
+
 export interface Launcher {
   /** Short name for diagnostics, e.g. `prismlauncher`. */
   readonly name: string
@@ -12,7 +18,7 @@ export interface Launcher {
   /** PID of the running game process for this instance, or `null` if stopped. */
   getPid       : () => Promise<number | null>
   /** Launch the game detached; resolves once the launch was issued. */
-  launch       : () => Promise<void>
+  launch       : (opts?: LaunchOptions) => Promise<void>
   /** Kill the game (graceful close, then force) and any sidecar watchdogs. */
   kill         : (pid: number) => Promise<void>
 }
@@ -31,9 +37,47 @@ export async function describeLauncher(launcher: Launcher): Promise<string> {
   }
 }
 
+export interface ClientWorldInfo {
+  folder        : string
+  name?         : string
+  dimension     : number
+  worldType?    : string
+  difficulty?   : string
+  gameMode?     : string
+  isTestWorld?  : boolean
+  doMobSpawning?: boolean
+}
+
+export interface ClientPlayerInfo {
+  name?     : string
+  alive     : boolean
+  x         : number
+  y         : number
+  z         : number
+  yaw       : number
+  pitch     : number
+  health    : number
+  gameMode? : string
+  dimension?: number
+}
+
+export interface ClientCtInfo {
+  crafttweakerLoaded: boolean
+  zenutilsLoaded    : boolean
+  probezsLoaded?    : boolean
+  logErrors?        : number
+  logWarnings?      : number
+}
+
 export interface ClientTelemetry {
   ok            : boolean
+  version?      : string
+  bootId?       : string
+  uptimeMs?     : number
   inWorld       : boolean
+  playerReady?  : boolean
+  worldSettleMs?: number
+  serverRunning?: boolean
   fmlLoaded     : boolean
   screen        : string
   buttons?      : string[]
@@ -48,6 +92,11 @@ export interface ClientTelemetry {
   autoJoinWorld?: string
   notice?       : string | null
   screenshot?   : string | null
+  syncStalled?  : boolean
+  pos?          : { x: number, y: number, z: number, yaw: number, pitch: number, health: number } | null
+  world?        : ClientWorldInfo | null
+  player?       : ClientPlayerInfo | null
+  crafttweaker? : ClientCtInfo | null
 }
 /** Outcome of a monitored launch. */
 export type MonitorOutcome

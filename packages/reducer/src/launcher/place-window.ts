@@ -2,7 +2,7 @@ import process from 'node:process'
 import { execa } from 'execa'
 
 export interface ScreenRect { x: number, y: number, w: number, h: number }
-export interface WinRect extends ScreenRect { hwnd: number, pid: number }
+export interface WinRect extends ScreenRect { hwnd: number, pid: number, ppid?: number }
 
 /** The screen whose top edge is highest (smallest y). Null when empty. */
 export function tallestTop(screens: ScreenRect[]): ScreenRect | null {
@@ -25,8 +25,8 @@ export function topRightCorner(screen: ScreenRect, winW: number, winH: number): 
  */
 export function pickWindow(wins: WinRect[], pid?: number): WinRect | null {
   if (!wins.length) return null
-  if (pid !== undefined) return wins.find((w) => w.pid === pid) ?? null
-  return wins.reduce((a, b) => (b.w * b.h > a.w * a.h ? b : a))
+  if (pid !== undefined) return wins.find(w => w.pid === pid) ?? wins.find(w => w.ppid === pid) ?? null
+  return wins.reduce((a, b) => b.w * b.h > a.w * a.h ? b : a)
 }
 
 const PS_PREAMBLE = `
@@ -45,17 +45,22 @@ $screens = [System.Windows.Forms.Screen]::AllScreens | ForEach-Object {
   $b = $_.Bounds
   [pscustomobject]@{ x=$b.X; y=$b.Y; w=$b.Width; h=$b.Height }
 }
-$wins = Get-Process javaw -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object {
+$ppids = @{}
+Get-CimInstance Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'" -ErrorAction SilentlyContinue | ForEach-Object { $ppids[[int]$_.ProcessId] = [int]$_.ParentProcessId }
+$wins = Get-Process javaw,java -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object {
   $r = New-Object "Win32.Native+RECT"
   $ok = [Win32.Native]::GetWindowRect($_.MainWindowHandle, [ref]$r)
-  if ($ok) { [pscustomobject]@{ hwnd=[int64]$_.MainWindowHandle; pid=$_.Id; x=$r.L; y=$r.T; w=$r.R-$r.L; h=$r.B-$r.T } }
+  if ($ok) {
+    $pp = if ($ppids.ContainsKey([int]$_.Id)) { $ppids[[int]$_.Id] } else { 0 }
+    [pscustomobject]@{ hwnd=[int64]$_.MainWindowHandle; pid=$_.Id; ppid=$pp; x=$r.L; y=$r.T; w=$r.R-$r.L; h=$r.B-$r.T }
+  }
 }
 [pscustomobject]@{ screens=@($screens); wins=@($wins) } | ConvertTo-Json -Compress -Depth 4
 `
 
-function ps(script: string, timeoutMs: number): Promise<string> {
-  return execa('powershell', ['-NoProfile', '-Command', PS_PREAMBLE + '\n' + script], { timeout: timeoutMs })
-    .then((r) => r.stdout)
+async function ps(script: string, timeoutMs: number): Promise<string> {
+  return execa('powershell', ['-NoProfile', '-Command', `${PS_PREAMBLE}\n${script}`], { timeout: timeoutMs })
+    .then(r => r.stdout)
 }
 
 async function processAlive(pid: number): Promise<boolean> {
@@ -73,7 +78,7 @@ export interface PlacedWindow { x: number, y: number, w: number, h: number, scre
 export interface PlaceOptions {
   waitMs?: number
   /** PID of the just-launched game. Aborts early if it dies; selects its window. */
-  pid?: number
+  pid?   : number
 }
 
 /**
@@ -92,10 +97,10 @@ export async function placeGameWindow(opts: PlaceOptions = {}): Promise<PlacedWi
     const win = pickWindow(snap.wins ?? [], opts.pid)
     if (screen && win && win.w > 0) {
       const { x, y } = topRightCorner(screen, win.w, win.h)
-      const moved: boolean = JSON.parse(await ps(
+      const moved = Boolean(JSON.parse(await ps(
         `$ok = [Win32.Native]::SetWindowPos([IntPtr]${win.hwnd}, [IntPtr]0, ${x}, ${y}, 0, 0, (0x0001 -bor 0x0004)); if ($ok) { 'true' } else { 'false' }`,
-        15_000,
-      ))
+        15_000
+      )) as unknown)
       if (!moved) throw new Error('SetWindowPos refused the move')
       const check = JSON.parse(await ps(PS_PROBE, 15_000)) as { wins: WinRect[] }
       const actual = pickWindow(check.wins ?? [], opts.pid ?? win.pid)
@@ -104,12 +109,12 @@ export async function placeGameWindow(opts: PlaceOptions = {}): Promise<PlacedWi
       }
       return { x: actual.x, y: actual.y, w: actual.w, h: actual.h, screen }
     }
-    if (opts.pid !== undefined && !(await processAlive(opts.pid))) {
+    if (opts.pid !== undefined && !await processAlive(opts.pid)) {
       throw new Error(`game process ${opts.pid} died while waiting for its window`)
     }
     if (Date.now() >= deadline) {
       throw new Error(`game window did not appear within ${waitMs}ms`)
     }
-    await new Promise((r) => setTimeout(r, 1000))
+    await new Promise(r => setTimeout(r, 1000))
   }
 }

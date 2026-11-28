@@ -126,6 +126,9 @@ const restartCmd = defineCommand({
     strict   : { type: 'boolean', alias: 's', description: 'Fail (exit 1) on post-load log ERROR/FATAL instead of warning' },
     reinstall: { type: 'boolean', description: '--server: re-run the loader installer (after a loader bump)' },
     force    : { type: 'boolean', alias: 'f', description: 'Take over even if another active agent owns this target' },
+    world    : { type: 'string', alias: 'W', description: 'World folder to join (defaults to ephemeral TEST_E2EE_FLAT)' },
+    recreate : { type: 'boolean', default: true, description: 'Recreate TEST_* world from scratch (use --no-recreate to keep)' },
+    menu     : { type: 'boolean', alias: 'M', description: 'Boot to main menu without joining a world; treat menu as ready' },
   },
   async run({ args }) {
     const mcPath = mcPathOf(args)
@@ -168,24 +171,29 @@ const restartCmd = defineCommand({
       server   : Boolean(args.server),
       reinstall: Boolean(args.reinstall),
       force    : Boolean(args.force),
+      world    : args.world ? String(args.world) : undefined,
+      recreate : args.recreate !== false,
+      menu     : Boolean(args.menu),
     })
   },
 })
 
 const readyCmd = defineCommand({
-  meta: { name: 'ready', description: 'Is the game loaded & ready for commands right now? (mod-agnostic)' },
+  meta: { name: 'ready', description: 'Is the game loaded & ready for commands right now? (world+player by default; --menu for main menu)' },
   args: {
     ...cwdArg,
     ...serverArg,
     wait   : { type: 'boolean', alias: 'w', description: 'Block until ready (or --timeout) instead of answering once' },
-    timeout: { type: 'string', alias: 'T', default: '600000', description: 'Max ms to wait with --wait (default 600000)' },
+    timeout: { type: 'string', alias: 'T', default: '900000', description: 'Max ms to wait with --wait (default 900000)' },
+    menu   : { type: 'boolean', alias: 'M', description: 'Treat main menu as ready (for tests that do not enter a world)' },
   },
   async run({ args }) {
     process.exitCode = await runReady({
       mcPath : mcPathOf(args),
       wait   : Boolean(args.wait),
-      timeout: Number(args.timeout) || 600_000,
+      timeout: Number(args.timeout) || 900_000,
       server : Boolean(args.server),
+      menu   : Boolean(args.menu),
     })
   },
 })
@@ -332,9 +340,7 @@ const HELP_EXAMPLES = [
   'mods and its own session, so a reduced server runs next to a full client.',
   'Configure it under `server:` in reducer.config.yml.',
   '',
-  'Readiness is mod-agnostic: a pack declares extra signals (ready.logPattern /',
-  'ready.tcpPort) in reducer.config.yml; without them a bare Forge launch is still',
-  'detected via "FML loaded + log quiet". Add --dry/-y to log changes as "assumed".',
+  'Readiness requires world+player settled for 2s by default (pass --menu if you specifically want the main menu). Add --dry/-y to log changes as "assumed".',
 ].join('\n')
 
 const mainCli = defineCommand({

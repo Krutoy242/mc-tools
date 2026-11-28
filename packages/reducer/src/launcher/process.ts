@@ -21,7 +21,7 @@ export async function listProcesses(exeName: string): Promise<ProcInfo[]> {
         '-NoProfile',
         '-Command',
         `Get-CimInstance Win32_Process -Filter "Name='${exeName.replace(/'/g, '')}'" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress`,
-      ], { timeout: 15_000 })
+      ], { timeout: 30_000 })
       return parseCimJson(stdout)
     }
     catch {
@@ -96,7 +96,7 @@ export async function killProcess(pid: number): Promise<void> {
         '-NoProfile',
         '-Command',
         `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { [void]$p.CloseMainWindow() }`,
-      ], { timeout: 15_000 })
+      ], { timeout: 30_000 })
     }
     catch { /* fall through to force kill */ }
   }

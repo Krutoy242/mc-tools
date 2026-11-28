@@ -84,8 +84,8 @@ export async function openServer(opts: OpenServerOptions): Promise<ServerTarget>
     gameDir,
     launcher,
     ready: {
-      // The pack's own signals describe its *client* (a world-join line, a mod's
-      // RMI port); a server that never joins a world would wait for them forever.
+      // The pack's own signals describe its *client* (a world-join line, a
+      // client companion port); a server that never joins a world would wait for them forever.
       logPattern: cfg.ready?.logPattern ?? DEDICATED_READY,
       tcpPort   : cfg.ready?.tcpPort ?? serverPort(gameDir),
       quietMs   : cfg.ready?.quietMs ?? opts.config.ready.quietMs,
