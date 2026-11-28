@@ -1,6 +1,7 @@
 import type { Ctx, Logger } from './types.js'
 import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
+import { homedir } from 'node:os'
 import process from 'node:process'
 import chalk from 'chalk'
 import { join, normalize } from 'pathe'
@@ -29,7 +30,10 @@ export { readSourceVersion, versionFromFileName } from './version.js'
 export type { SourceVersion } from './version.js'
 
 /** Default `MOD_SOURCES` location when neither option nor env var is set. */
-const DEFAULT_MOD_SOURCES = 'e:/CODING_STATIC/mc/mod/'
+const DEFAULT_MOD_SOURCES = join(
+  process.env.LOCALAPPDATA ?? process.env.XDG_CACHE_HOME ?? join(homedir(), '.cache'),
+  'mctools-source'
+)
 
 export interface FindModSourceOptions {
   /** Directory holding cloned / decompiled mod sources. Default: `$MOD_SOURCES` or a built-in path. */

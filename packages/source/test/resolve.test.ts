@@ -29,16 +29,16 @@ describe('findAddon', () => {
   })
 
   it('prefers the addon owning an already-resolved jar', () => {
-    const jar = { jarPath: 'D:/mc/mods/Botania-1.12.2.jar', displayName: 'Botania', modid: 'botania' }
+    const jar = { jarPath: '/mock/mods/Botania-1.12.2.jar', displayName: 'Botania', modid: 'botania' }
     expect(findAddon(instance, 'jei', jar)?.name).toBe('Botania')
   })
 })
 
 describe('resolveContext', () => {
   it('normalizes paths to forward slashes and applies options', () => {
-    const ctx = resolveContext({ modSources: 'C:\\src\\mods', mcDir: 'C:\\mc', cfApiKey: 'k', silent: true })
-    expect(ctx.modSources).toBe('C:/src/mods')
-    expect(ctx.mcDir).toBe('C:/mc')
+    const ctx = resolveContext({ modSources: 'mock\\src\\mods', mcDir: 'mock\\mc', cfApiKey: 'k', silent: true })
+    expect(ctx.modSources).toBe('mock/src/mods')
+    expect(ctx.mcDir).toBe('mock/mc')
     expect(ctx.cfApiKey).toBe('k')
     expect(typeof ctx.log).toBe('function')
   })
