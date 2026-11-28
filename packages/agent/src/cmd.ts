@@ -1,23 +1,74 @@
 import type { AgentOptions } from './client.ts'
-import {  sendCommand } from './client.ts'
+import { sendCommand } from './client.ts'
 
 export interface CmdResult {
-  command: string
-  // MIGRATION BOUNDARY (advisor review 2026-10-08, item 4): uuid/reply exist
-  // only for shape-compat with the old RMI path (run-cmd.ts reads .reply).
-  // Switch callers to .output, then delete both fields.
-  uuid   : string
-  ok     : boolean
-  reply  : string
-  output : string
-  ms     : number
+  command : string
+  ok      : boolean
+  success?: number
+  output  : string
+  ms      : number
+  perf?   : Record<string, unknown>
 }
 
-export interface AgentPos { x: number, y: number, z: number, yaw: number, pitch: number, health: number }
+export interface AgentPos {
+  x     : number
+  y     : number
+  z     : number
+  yaw   : number
+  pitch : number
+  health: number
+}
+
+export interface AgentWorldInfo {
+  folder?       : string
+  dimension     : number
+  worldType?    : string
+  difficulty?   : string
+  gameMode?     : string
+  isTestWorld?  : boolean
+  doMobSpawning?: boolean
+}
+
+export interface AgentPlayerInfo {
+  name     : string
+  alive    : boolean
+  x        : number
+  y        : number
+  z        : number
+  yaw      : number
+  pitch    : number
+  health   : number
+  dimension: number
+}
+
+export interface AgentCtInfo {
+  crafttweakerLoaded: boolean
+  zenutilsLoaded    : boolean
+  probezsLoaded?    : boolean
+  logErrors?        : number
+  logWarnings?      : number
+}
+
+export interface AgentInvSlot {
+  slot?  : string | number
+  id     : string
+  n      : number
+  dmg    : number
+  name?  : string
+  hasNbt?: boolean
+}
+
 export interface AgentState {
   ok            : boolean
+  version?      : string
+  bootId?       : string
+  uptimeMs?     : number
   inWorld       : boolean
   fmlLoaded     : boolean
+  serverRunning?: boolean
+  playerReady?  : boolean
+  worldSettleMs?: number
+  lookLocked?   : boolean
   screen        : string
   buttons       : string[]
   gameplay      : string
@@ -33,33 +84,67 @@ export interface AgentState {
   screenshot?   : string | null
   syncStalled?  : boolean
   pos           : AgentPos | null
-  inv           : Array<{ id: string, n: number, dmg: number } | null>
+  player?       : AgentPlayerInfo | null
+  world?        : AgentWorldInfo | null
+  crafttweaker? : AgentCtInfo | null
+  perf?         : Record<string, unknown>
+  inv           : Array<AgentInvSlot | null>
 }
 
-function shortUuid(): string {
-  return Math.random().toString(16).slice(2, 8)
+export type NbtRequest
+  = | { kind: 'block', x?: number, y?: number, z?: number, target?: boolean }
+    | { kind: 'entity', uuid?: string, type?: string, radius?: number, target?: boolean }
+    | { kind: 'item', slot?: string }
+
+export interface LookRequest {
+  x?     : number
+  y?     : number
+  z?     : number
+  yaw?   : number
+  pitch? : number
+  face?  : string
+  lock?  : boolean
+  unlock?: boolean
 }
 
-/**
- * Run a Minecraft command through the mod (`{"cmd":"cmd"}` on the server
- * thread with captured sender output). Same return shape as the old RMI path.
- */
-export async function execCmd(cmd: string, opts: AgentOptions = {}): Promise<CmdResult> {
-  const command = cmd.startsWith('/') ? cmd : `/${cmd}`
-  if (command.trim() === '/') throw new Error('Empty command')
-  const uuid = shortUuid()
-  const t0 = performance.now()
-  const r = (await sendCommand({ cmd: 'cmd', text: command }, opts)) as Record<string, unknown> | undefined
-  const rawOut = r?.output ?? r?.reply
-  const output = typeof rawOut === 'string' || typeof rawOut === 'number' || typeof rawOut === 'boolean' ? String(rawOut) : ''
-  return {
-    command,
-    uuid,
-    ok   : r?.ok === true,
-    reply: output,
-    output,
-    ms   : performance.now() - t0,
+export interface ClickRequest {
+  button    : 'left' | 'right' | 0 | 1
+  holdTicks?: number
+  x?        : number
+  y?        : number
+  z?        : number
+  face?     : string
+  sneak?    : boolean
+}
+
+export interface ZsDiagnostic {
+  kind   : string
+  file   : string
+  line?  : number
+  message: string
+}
+
+export interface ZsCheckResult {
+  ok          : boolean
+  err?        : string
+  errorCount  : number
+  warningCount: number
+  filesScanned: number
+  syntax?     : Record<string, unknown>
+  errors      : ZsDiagnostic[]
+  warnings    : ZsDiagnostic[]
+  perf?       : Record<string, unknown>
+}
+
+async function callChecked(
+  payload: Record<string, unknown>,
+  opts: AgentOptions = {}
+): Promise<Record<string, unknown>> {
+  const r = (await sendCommand(payload, opts)) as Record<string, unknown> | undefined
+  if (!r || typeof r !== 'object') {
+    throw new Error(`e2ee-agent ${String(payload.cmd)} returned empty reply`)
   }
+  return r
 }
 
 function asPos(v: unknown): AgentPos | null {
@@ -67,13 +152,38 @@ function asPos(v: unknown): AgentPos | null {
   return v as AgentPos
 }
 
-/** One snapshot: lock-free telemetry + best-effort pos/inv (safe even outside a world). */
+/**
+ * Run a Minecraft server command through e2ee-agent (`{"cmd":"cmd"}`).
+ * Preserves `ok: false` when Minecraft returns command success count 0.
+ */
+export async function execCmd(cmd: string, opts: AgentOptions = {}): Promise<CmdResult> {
+  const command = cmd.startsWith('/') ? cmd : `/${cmd}`
+  if (command.trim() === '/') throw new Error('Empty command')
+  const t0 = performance.now()
+  const timeoutMs = opts.timeoutMs ?? 60_000
+  const r = await callChecked(
+    { cmd: 'cmd', text: command, timeoutMs },
+    { ...opts, timeoutMs: Math.max(timeoutMs + 2000, 15_000) }
+  )
+  const rawOut = r.output
+  const output = typeof rawOut === 'string' || typeof rawOut === 'number' || typeof rawOut === 'boolean'
+    ? String(rawOut)
+    : ''
+  return {
+    command,
+    ok     : r.ok === true,
+    success: typeof r.success === 'number' ? r.success : undefined,
+    output,
+    ms     : performance.now() - t0,
+    perf   : r.perf && typeof r.perf === 'object' ? (r.perf as Record<string, unknown>) : undefined,
+  }
+}
+
+/** One snapshot: lock-free telemetry + best-effort pos/player/world/inv (screenshot opt-in). */
 export async function state(opts: AgentOptions & { shot?: boolean } = {}): Promise<AgentState> {
-  const { shot = true, ...agentOpts } = opts
-  const r = (await sendCommand({ cmd: 'state', shot }, agentOpts)) as Record<string, unknown> | undefined
-  // Fail loudly, not with zeroed fields: a silent zero-pos poisons callers
-  // (advisor review 2026-10-08, item 3). execCmd keeps ok:false for chains.
-  if (r?.ok !== true) {
+  const { shot = false, ...agentOpts } = opts
+  const r = await callChecked({ cmd: 'state', shot }, agentOpts)
+  if (r.ok !== true) {
     throw new Error(`e2ee-agent state failed: ${JSON.stringify(r).slice(0, 200)}`)
   }
   if (typeof r.screen !== 'string' || !Array.isArray(r.inv)) {
@@ -87,12 +197,19 @@ export async function state(opts: AgentOptions & { shot?: boolean } = {}): Promi
   const buttons = Array.isArray(r.buttons)
     ? r.buttons.filter((b): b is string => typeof b === 'string')
     : []
-  const inv = r.inv as Array<{ id: string, n: number, dmg: number } | null>
+  const inv = r.inv as Array<AgentInvSlot | null>
   const mouseGrabbed = Boolean(r.mouseGrabbed ?? false)
   return {
     ok           : true,
+    version      : typeof r.version === 'string' ? r.version : undefined,
+    bootId       : typeof r.bootId === 'string' ? r.bootId : undefined,
+    uptimeMs     : typeof r.uptimeMs === 'number' ? r.uptimeMs : undefined,
     inWorld,
     fmlLoaded    : Boolean(r.fmlLoaded ?? true),
+    serverRunning: typeof r.serverRunning === 'boolean' ? r.serverRunning : undefined,
+    playerReady  : typeof r.playerReady === 'boolean' ? r.playerReady : undefined,
+    worldSettleMs: typeof r.worldSettleMs === 'number' ? r.worldSettleMs : undefined,
+    lookLocked   : typeof r.lookLocked === 'boolean' ? r.lookLocked : undefined,
     screen       : r.screen,
     buttons,
     gameplay     : typeof r.gameplay === 'string' ? r.gameplay : (inWorld ? 'ticking' : 'menu'),
@@ -108,6 +225,104 @@ export async function state(opts: AgentOptions & { shot?: boolean } = {}): Promi
     screenshot   : typeof r.screenshot === 'string' ? r.screenshot : null,
     syncStalled  : r.syncStalled === true ? true : undefined,
     pos,
+    player       : r.player && typeof r.player === 'object' ? (r.player as AgentPlayerInfo) : null,
+    world        : r.world && typeof r.world === 'object' ? (r.world as AgentWorldInfo) : null,
+    crafttweaker : r.crafttweaker && typeof r.crafttweaker === 'object' ? (r.crafttweaker as AgentCtInfo) : null,
+    perf         : r.perf && typeof r.perf === 'object' ? (r.perf as Record<string, unknown>) : undefined,
     inv,
+  }
+}
+
+export async function joinWorld(
+  world?: string,
+  opts: AgentOptions & { recreate?: boolean } = {}
+): Promise<Record<string, unknown>> {
+  const { recreate, ...agentOpts } = opts
+  return callChecked({
+    cmd: 'join',
+    ...world ? { world } : {},
+    ...recreate !== undefined ? { recreate } : {},
+  }, { ...agentOpts, timeoutMs: agentOpts.timeoutMs ?? 60_000 })
+}
+
+export async function lookAt(req: LookRequest, opts: AgentOptions = {}): Promise<Record<string, unknown>> {
+  return callChecked({ cmd: 'look', ...req }, opts)
+}
+
+export async function lookUnlock(opts: AgentOptions = {}): Promise<Record<string, unknown>> {
+  return callChecked({ cmd: 'lookunlock' }, opts)
+}
+
+export async function clickMouse(req: ClickRequest, opts: AgentOptions = {}): Promise<Record<string, unknown>> {
+  const defaultTimeout = Math.max(20_000, (req.holdTicks ?? 1) * 100 + 10_000)
+  return callChecked({ cmd: 'click', ...req }, { ...opts, timeoutMs: opts.timeoutMs ?? defaultTimeout })
+}
+
+export async function readNbt(req: NbtRequest, opts: AgentOptions = {}): Promise<Record<string, unknown>> {
+  return callChecked({ cmd: 'nbt', ...req }, opts)
+}
+
+export async function getInv(opts: AgentOptions = {}): Promise<Record<string, unknown>> {
+  return callChecked({ cmd: 'inv' }, opts)
+}
+
+export async function giveItem(
+  req: { item: string, count?: number, meta?: number, nbt?: string },
+  opts: AgentOptions = {}
+): Promise<Record<string, unknown>> {
+  return callChecked({ cmd: 'give', ...req }, opts)
+}
+
+export async function takeItem(
+  req: { item?: string, slot?: number, count?: number, meta?: number },
+  opts: AgentOptions = {}
+): Promise<Record<string, unknown>> {
+  return callChecked({ cmd: 'take', ...req }, opts)
+}
+
+export async function resetWorld(
+  req: { radius?: number, recreate?: boolean, world?: string } = {},
+  opts: AgentOptions = {}
+): Promise<Record<string, unknown>> {
+  return callChecked({ cmd: 'reset', ...req }, { ...opts, timeoutMs: opts.timeoutMs ?? (req.recreate ? 150_000 : 120_000) })
+}
+
+export async function takeShot(opts: AgentOptions & { temp?: boolean } = {}): Promise<Record<string, unknown>> {
+  const { temp = true, ...agentOpts } = opts
+  return callChecked({ cmd: 'shot', temp }, agentOpts)
+}
+
+export async function zsCheck(
+  req: { loader?: string, mixins?: boolean, modloaded?: boolean } = {},
+  opts: AgentOptions = {}
+): Promise<ZsCheckResult> {
+  const r = await callChecked({ cmd: 'zscheck', ...req }, { ...opts, timeoutMs: opts.timeoutMs ?? 125_000 })
+  return {
+    ok          : r.ok === true,
+    err         : typeof r.err === 'string' ? r.err : undefined,
+    errorCount  : typeof r.errorCount === 'number' ? r.errorCount : 0,
+    warningCount: typeof r.warningCount === 'number' ? r.warningCount : 0,
+    filesScanned: typeof r.filesScanned === 'number' ? r.filesScanned : 0,
+    syntax      : r.syntax && typeof r.syntax === 'object' ? (r.syntax as Record<string, unknown>) : undefined,
+    errors      : Array.isArray(r.errors) ? (r.errors as ZsDiagnostic[]) : [],
+    warnings    : Array.isArray(r.warnings) ? (r.warnings as ZsDiagnostic[]) : [],
+    perf        : r.perf && typeof r.perf === 'object' ? (r.perf as Record<string, unknown>) : undefined,
+  }
+}
+
+export async function getPerf(
+  req: { deep?: boolean, sampleMs?: number } = {},
+  opts: AgentOptions = {}
+): Promise<{ ok: boolean, perf?: Record<string, unknown>, err?: string }> {
+  const sampleMs = req.sampleMs ?? 1000
+  const timeoutMs = req.deep ? Math.max(sampleMs + 4000, 8000) : 5000
+  const r = await callChecked(
+    { cmd: 'perf', deep: req.deep === true, sampleMs },
+    { ...opts, timeoutMs: opts.timeoutMs ?? timeoutMs }
+  )
+  return {
+    ok  : r.ok === true,
+    perf: r.perf && typeof r.perf === 'object' ? (r.perf as Record<string, unknown>) : undefined,
+    err : typeof r.err === 'string' ? r.err : undefined,
   }
 }

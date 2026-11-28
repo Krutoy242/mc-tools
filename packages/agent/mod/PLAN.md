@@ -7,13 +7,13 @@
 localhost socket, built without Gradle.
 
 **Architecture:** `@Mod` + `ClientProxy` (socket thread) + main-thread
-dispatch via `addScheduledTask`; all `net.minecraft` touches through
+dispatch via `Mc.sync` (`MODAL_QUEUE`); all `net.minecraft` touches through
 `ObfuscationReflectionHelper` so `javac` only needs the Forge universal jar.
 
 **Tech Stack:** Java 8 bytecode (`javac --release 8`), Forge 14.23.5.2860,
 Cleanroom 0.6.11-alpha, raw `java.net` socket, Gson (ships with Forge).
 
-**Spec:** `mc-tools/mod/e2ee-agent/README.md` + this file.
+**Spec:** `mc-tools/packages/agent/mod/README.md` + this file.
 
 ## Global Constraints
 
@@ -41,18 +41,18 @@ Cleanroom 0.6.11-alpha, raw `java.net` socket, Gson (ships with Forge).
 ### Task 1: Skeleton that loads
 
 **Files:**
-- Create: `mc-tools/mod/e2ee-agent/src/com/e2ee/agent/AgentMod.java`
-- Create: `mc-tools/mod/e2ee-agent/mcmod.info`
-- Create: `mc-tools/mod/e2ee-agent/build.sh`
-- Create: `mc-tools/mod/e2ee-agent/README.md`
+- Create: `mc-tools/packages/agent/mod/src/com/e2ee/agent/AgentMod.java`
+- Create: `mc-tools/packages/agent/mod/mcmod.info`
+- Create: `mc-tools/packages/agent/mod/build.sh`
+- Create: `mc-tools/packages/agent/mod/README.md`
 
 **Interfaces:**
-- Produces: `out/e2ee-agent-0.1.jar` with `com/e2ee/agent/AgentMod.class`.
+- Produces: `out/e2ee-agent-0.3.0.jar` with `com/e2ee/agent/AgentMod.class`.
 
 - [ ] Step 1: Compile via `bash build.sh` — expect `BUILT:` + byte count.
 - [ ] Step 2: Install + reduced boot, expect `E2EE-AGENT init done` in
   `logs/debug.log` and `ready` green (main menu is enough).
-- [ ] Step 3: Enter world (throwaway copy), expect auto-join + `mc-cmd`
+- [ ] Step 3: Enter world (throwaway copy), expect auto-join + `pnpm mc cmd`
   answering.
 
 ### Task 2: Socket bridge (ping + snapshot) — DONE

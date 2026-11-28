@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.awt.image.BufferedImage;
 import java.io.File;
+import java.io.RandomAccessFile;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
@@ -24,20 +25,23 @@ import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
 
 /**
- * Lock-free client telemetry, modal-safe GuiConfirmation handling,
- * tick-stall watchdog, and render-hook temporary screenshot capture.
+ * Lock-free client telemetry, 2-second world settle readiness tracking,
+ * modal-safe GuiConfirmation handling, tick-stall watchdog, and render-hook
+ * opt-in screenshot capture.
  */
 final class Telemetry {
     private static final Pattern TEST_WORLD_RE = Pattern.compile("^TEST_.*", Pattern.CASE_INSENSITIVE);
     private static final long TICK_STALL_NANOS = 2_000_000_000L;
     private static final long RENDER_STALL_NANOS = 2_000_000_000L;
+    static final long WORLD_SETTLE_NANOS = 2_000_000_000L;
     private static final long SHOT_CACHE_MS = 500L;
-    private static final long SHOT_TIMEOUT_MS = 800L;
+    private static final long SHOT_TIMEOUT_MS = 1500L;
     private static final int MAX_CONFIRM_NOTICES = 8;
 
     static volatile long clientTicks = 0L;
     static volatile long lastTickNanos = 0L;
     static volatile long lastRenderNanos = 0L;
+    static volatile long worldReadySinceNanos = 0L;
     static volatile String lastScreen = "none";
     static volatile List<String> lastButtons = new ArrayList<String>();
     static volatile boolean lastVisible = true;
@@ -58,6 +62,13 @@ final class Telemetry {
 
     private static volatile boolean tickStalled = false;
     private static volatile boolean watchdogStarted = false;
+    private static volatile long lastPerfLogNanos = 0L;
+    private static volatile long cachedCtLogOffset = -1L;
+    private static volatile long cachedCtLogFileLen = -1L;
+    private static volatile long cachedCtLogMtime = -1L;
+    private static volatile long cachedCtLogHeadHash = 0L;
+    private static volatile int cachedCtLogErrors = 0;
+    private static volatile int cachedCtLogWarnings = 0;
 
     // Cached reflection handles (resolved once on Client thread).
     private static Method dispIsCreated;
@@ -102,20 +113,41 @@ final class Telemetry {
                 boolean stalledNow = inWorld && !paused && last > 0 && (System.nanoTime() - last) > TICK_STALL_NANOS;
                 if (stalledNow && !tickStalled) {
                     tickStalled = true;
+                    worldReadySinceNanos = 0L;
                     JsonObject o = new JsonObject();
                     o.addProperty("screen", cur);
                     o.addProperty("silentMs", (System.nanoTime() - last) / 1_000_000L);
+                    addPerf(o);
                     AgentLog.log("tick_stall", o);
+                    lastPerfLogNanos = System.nanoTime();
                 } else if (!stalledNow && tickStalled) {
                     tickStalled = false;
                     JsonObject o = new JsonObject();
                     o.addProperty("screen", cur);
+                    addPerf(o);
                     AgentLog.log("tick_resume", o);
+                    lastPerfLogNanos = System.nanoTime();
+                } else if (lastPerfLogNanos == 0L || System.nanoTime() - lastPerfLogNanos >= 30_000_000_000L) {
+                    lastPerfLogNanos = System.nanoTime();
+                    JsonObject o = new JsonObject();
+                    o.addProperty("screen", cur);
+                    if (tickStalled) {
+                        o.addProperty("stalled", true);
+                    }
+                    addPerf(o);
+                    AgentLog.log("perf", o);
                 }
             } catch (InterruptedException ie) {
                 return;
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    private static void addPerf(JsonObject o) {
+        try {
+            o.add("perf", PerfMonitor.heartbeatSnapshot());
+        } catch (Throwable ignored) {
         }
     }
 
@@ -125,7 +157,8 @@ final class Telemetry {
             return;
         }
         clientTicks++;
-        lastTickNanos = System.nanoTime();
+        long now = System.nanoTime();
+        lastTickNanos = now;
         refreshWindowFlags();
         Mc.drainModalQueue();
         Object screenObj = Mc.currentScreenSafe();
@@ -136,6 +169,81 @@ final class Telemetry {
         if ("none".equals(cur)) {
             lastModalNotice = null;
         }
+        updateWorldSettleTimer(now, cur);
+    }
+
+    private static boolean isClientPlayerAliveSafe() {
+        try {
+            Object p = Mc.player();
+            if (p == null) {
+                return false;
+            }
+            float hp = ((Number) p.getClass().getMethod("func_110143_aJ").invoke(p)).floatValue();
+            return hp > 0.0f;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isIntegratedServerAlive(Object srv) {
+        if (srv == null) {
+            return true;
+        }
+        try {
+            Boolean stopped = (Boolean) srv.getClass().getMethod("func_71241_aa").invoke(srv); // isServerStopped
+            return !Boolean.TRUE.equals(stopped);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static void updateWorldSettleTimer(long now, String screen) {
+        boolean inWorld = Mc.isInWorldSafe();
+        boolean paused = Mc.isGamePausedSafe();
+        boolean loading = "GuiDownloadTerrain".equals(screen)
+            || "GuiScreenWorking".equals(screen)
+            || "GuiConnecting".equals(screen)
+            || "GuiConfirmation".equals(screen)
+            || "GuiNotification".equals(screen)
+            || "GuiDisconnected".equals(screen)
+            || "GuiGameOver".equals(screen);
+        Object srv = Mc.integratedServerSafe();
+        if (inWorld && !paused && !loading && isClientPlayerAliveSafe()
+            && isIntegratedServerAlive(srv) && AutoJoin.areTestRulesReady()) {
+            if (worldReadySinceNanos == 0L) {
+                worldReadySinceNanos = now;
+            }
+        } else {
+            worldReadySinceNanos = 0L;
+        }
+    }
+
+    static long worldSettleMs() {
+        long since = worldReadySinceNanos;
+        if (since <= 0L) {
+            return 0L;
+        }
+        return Math.max(0L, (System.nanoTime() - since) / 1_000_000L);
+    }
+
+    static boolean isPlayerReadyNow(String screen, boolean inWorld, boolean paused, boolean ticking) {
+        if (!inWorld || paused || !ticking) {
+            return false;
+        }
+        if ("GuiGameOver".equals(screen)
+            || "GuiDownloadTerrain".equals(screen)
+            || "GuiScreenWorking".equals(screen)
+            || "GuiConnecting".equals(screen)
+            || "GuiConfirmation".equals(screen)
+            || "GuiNotification".equals(screen)
+            || "GuiDisconnected".equals(screen)) {
+            return false;
+        }
+        if (!isClientPlayerAliveSafe() || !isIntegratedServerAlive(Mc.integratedServerSafe())
+            || !AutoJoin.areTestRulesReady()) {
+            return false;
+        }
+        return worldSettleMs() >= (WORLD_SETTLE_NANOS / 1_000_000L);
     }
 
     @SubscribeEvent
@@ -226,6 +334,7 @@ final class Telemetry {
             lastModalNotice = null;
         }
         if ("GuiMainMenu".equals(to) || "GuiCustom".equals(to) || "GuiWorldSelection".equals(to) || "GuiDisconnected".equals(to)) {
+            worldReadySinceNanos = 0L;
             synchronized (AUTO_CONFIRM_NOTICES) {
                 AUTO_CONFIRM_NOTICES.clear();
             }
@@ -492,6 +601,109 @@ final class Telemetry {
         }
     }
 
+    static synchronized JsonObject craftTweakerStatusJson() {
+        JsonObject o = new JsonObject();
+        boolean ct = false;
+        boolean zu = false;
+        boolean pzs = false;
+        try {
+            ct = Loader.isModLoaded("crafttweaker");
+            zu = Loader.isModLoaded("zenutils");
+            pzs = Loader.isModLoaded("probezs");
+        } catch (Throwable ignored) {
+        }
+        o.addProperty("crafttweakerLoaded", ct);
+        o.addProperty("zenutilsLoaded", zu);
+        o.addProperty("probezsLoaded", pzs);
+        File ctLog = new File(Mc.gameDirSafe(), "crafttweaker.log");
+        if (ctLog.isFile()) {
+            long len = ctLog.length();
+            long mtime = ctLog.lastModified();
+            if (len != cachedCtLogFileLen || mtime != cachedCtLogMtime) {
+                if (refreshCtLogCounts(ctLog, len, mtime)) {
+                    cachedCtLogFileLen = len;
+                    cachedCtLogMtime = mtime;
+                }
+            }
+            o.addProperty("logErrors", cachedCtLogErrors);
+            o.addProperty("logWarnings", cachedCtLogWarnings);
+        }
+        return o;
+    }
+
+    /** Count new CT log lines without materializing the whole (tens of MB) file. */
+    private static boolean refreshCtLogCounts(File ctLog, long len, long mtime) {
+        try (RandomAccessFile raf = new RandomAccessFile(ctLog, "r")) {
+            byte[] head = new byte[(int) Math.min(256L, len)];
+            int headRead = head.length > 0 ? raf.read(head) : 0;
+            long headHash = 1125899906842597L;
+            for (int i = 0; i < headRead; i++) {
+                headHash = headHash * 31L + (head[i] & 0xFF);
+            }
+            boolean reset = cachedCtLogOffset < 0L || len < cachedCtLogOffset
+                || (cachedCtLogMtime >= 0L && mtime < cachedCtLogMtime)
+                || (cachedCtLogFileLen >= 256L && headRead == 256 && headHash != cachedCtLogHeadHash);
+            long start = reset ? 0L : cachedCtLogOffset;
+            int errors = reset ? 0 : cachedCtLogErrors;
+            int warnings = reset ? 0 : cachedCtLogWarnings;
+            long lastNewlinePos = start;
+            raf.seek(start);
+            byte[] buf = new byte[65536];
+            byte[] line = new byte[65536];
+            int lineLen = 0;
+            boolean overflow = false;
+            long pos = start;
+            int n;
+            while ((n = raf.read(buf)) > 0) {
+                for (int i = 0; i < n; i++) {
+                    byte b = buf[i];
+                    pos++;
+                    if (b == '\n') {
+                        lastNewlinePos = pos;
+                        if (!overflow) {
+                            if (containsAscii(line, lineLen, "[ERROR]") || containsAscii(line, lineLen, "[FATAL]")) {
+                                errors++;
+                            } else if (containsAscii(line, lineLen, "[WARNING]")) {
+                                warnings++;
+                            }
+                        }
+                        lineLen = 0;
+                        overflow = false;
+                    } else if (!overflow) {
+                        if (lineLen < line.length) {
+                            line[lineLen++] = b;
+                        } else {
+                            overflow = true;
+                        }
+                    }
+                }
+            }
+            // Leave a trailing partial line for the next poll so markers split
+            // across flush boundaries are still counted once complete.
+            cachedCtLogErrors = errors;
+            cachedCtLogWarnings = warnings;
+            cachedCtLogOffset = lastNewlinePos;
+            cachedCtLogHeadHash = headHash;
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean containsAscii(byte[] hay, int len, String needle) {
+        int m = needle.length();
+        for (int i = 0; i <= len - m; i++) {
+            int j = 0;
+            while (j < m && hay[i + j] == (byte) needle.charAt(j)) {
+                j++;
+            }
+            if (j == m) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static String gameplayState(String screen, boolean inWorld, boolean paused, boolean minimized, boolean ticking) {
         if ("GuiConfirmation".equals(screen) || "GuiNotification".equals(screen)) {
             return "modal";
@@ -522,8 +734,7 @@ final class Telemetry {
 
     static File screenshotTargetFile() {
         File gameDir = Mc.gameDirSafe();
-        File mcTools = new File(gameDir, "mc-tools");
-        File base = mcTools.isDirectory() ? new File(mcTools, ".cache") : new File(gameDir, ".cache");
+        File base = new File(new File(gameDir, ".cache"), "e2ee-agent");
         return new File(base, "screen.png");
     }
 
@@ -537,6 +748,8 @@ final class Telemetry {
         }
         long lastR = lastRenderNanos;
         if (lastR == 0L || (System.nanoTime() - lastR) > RENDER_STALL_NANOS) {
+            AgentMod.LOG.warn("E2EE-AGENT screenshot skipped: render stall ("
+                + (lastR == 0L ? "no render" : ((System.nanoTime() - lastR) / 1_000_000L) + "ms") + ")");
             return null;
         }
         if (!force && lastShotPath != null && (System.currentTimeMillis() - lastShotAtMs) < SHOT_CACHE_MS) {
@@ -554,6 +767,7 @@ final class Telemetry {
         try {
             img = fut.get(SHOT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         } catch (Throwable t) {
+            AgentMod.LOG.warn("E2EE-AGENT screenshot capture failed: " + t);
             PENDING_SHOT.compareAndSet(fut, null);
             return null;
         }
@@ -583,6 +797,7 @@ final class Telemetry {
                 lastShotAtMs = System.currentTimeMillis();
                 return normalized;
             } catch (Throwable t) {
+                AgentMod.LOG.warn("E2EE-AGENT screenshot write failed: " + t);
                 return null;
             } finally {
                 try {
@@ -638,6 +853,7 @@ final class Telemetry {
             }
             return (BufferedImage) createScreenshotMethod.invoke(null, w, h, fb);
         } catch (Throwable t) {
+            AgentMod.LOG.warn("E2EE-AGENT screenshot readback failed: " + t);
             return null;
         }
     }

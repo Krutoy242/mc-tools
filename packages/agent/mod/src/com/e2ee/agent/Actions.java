@@ -61,7 +61,7 @@ final class Actions {
                 o.addProperty("id", String.valueOf(rl));
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // Click the first button whose label contains the given text on the
@@ -106,7 +106,7 @@ final class Actions {
                 }
                 return SocketServer.err("no button: " + label);
             }
-        });
+        }, 15_000L);
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -262,7 +262,7 @@ final class Actions {
                 o.addProperty("pitch", wantPitch);
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // First of two class names that loads (dual org.lwjgl/org.lwjglx:
@@ -297,17 +297,6 @@ final class Actions {
                 // one-shot setKeyBindState alone never touches them.
                 try {
                     Class<?> kbCls = kb;
-                    String mapHit = "miss";
-                    try {
-                        java.util.Map<Object, Object> map =
-                            (java.util.Map<Object, Object>) ObfuscationReflectionHelper.getPrivateValue(
-                                (Class) kbCls, null, "field_74516_a");
-                        if (map != null && map.get(Integer.valueOf(code)) != null) {
-                            mapHit = "hit";
-                        }
-                    } catch (Exception e) {
-                        mapHit = "err";
-                    }
                     String arrHit = "miss";
                     try {
                         Object mc = Mc.minecraft();
@@ -346,7 +335,7 @@ final class Actions {
                     } catch (Exception e) {
                         arrHit = "err:" + e.getMessage();
                     }
-                    edge = "map:" + mapHit + ",array:" + arrHit;
+                    edge = "array:" + arrHit;
                 } catch (Exception e) {
                     edge = "err:" + e.getMessage();
                 }
@@ -367,7 +356,7 @@ final class Actions {
                 o.addProperty("via", via);
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // Relative mouse look: one-shot event-path inject plus a closed-loop
@@ -387,7 +376,7 @@ final class Actions {
                 o.addProperty("via", via + "+closedloop");
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // Inject a look delta into the LIVE Mouse accumulators. Direct dx/dy
@@ -464,7 +453,7 @@ final class Actions {
                 o.addProperty("via", via);
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // Dump the currently open container: windowId + every slot.
@@ -494,7 +483,7 @@ final class Actions {
                 o.add("slots", arr);
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // Screenshot of the game window: vanilla saveScreenshot into
@@ -567,7 +556,7 @@ final class Actions {
                 o.addProperty("png", b64);
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // All Item.REGISTRY keys (e.g. minecraft:stone). Tries the vanilla
@@ -613,7 +602,7 @@ final class Actions {
                 o.add("ids", arr);
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // Display name of player-inventory slot 0-35 (getDisplayName).
@@ -648,7 +637,7 @@ final class Actions {
                 o.addProperty("n", n);
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // Bot cursor: virtual position in scaled GUI coords (y-down), shown as
@@ -685,7 +674,7 @@ final class Actions {
                 CursorBot.moveNow();
                 return CursorBot.stateJson();
             }
-        });
+        }, 15_000L);
     }
 
     static JsonObject cursorclick(final int button) throws Exception {
@@ -700,7 +689,7 @@ final class Actions {
                 RawHold.releaseAfter(button, 6);
                 return CursorBot.stateJson();
             }
-        });
+        }, 15_000L);
     }
 
     static JsonObject cursorstate() throws Exception {
@@ -757,7 +746,7 @@ final class Actions {
                 }
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // Close any open GuiScreen (displayGuiScreen(null)). Test hermeticity:
@@ -781,7 +770,7 @@ final class Actions {
                 o.addProperty("screen", Mc.screenName());
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // GUI key event via the Keyboard queue: GuiScreen.keyTyped reads
@@ -799,7 +788,7 @@ final class Actions {
                 o.addProperty("via", kb.getName());
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // Situational awareness: motion vector + air gap below feet + ground id.
@@ -952,7 +941,7 @@ final class Actions {
                 o.addProperty("hover", hover);
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // Drain raw Mouse events (up to 8): proves whether injected button
@@ -975,7 +964,7 @@ final class Actions {
                 o.addProperty("pauseOnLostFocus", false);
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
     // Run a server command on the integrated-server thread and capture what
@@ -984,50 +973,38 @@ final class Actions {
     // compile-time MC interface): dispatch is by signature, never by SRG
     // name — the only SRG string is getUnformattedText, with fallbacks.
     static JsonObject cmd(final String text) throws Exception {
+        return cmd(text, 60_000L);
+    }
+
+    static JsonObject cmd(final String text, final long rawTimeoutMs) throws Exception {
         Object mc = Mc.minecraft();
         final Object server = integratedServer(mc);
         if (server == null) {
             return SocketServer.err("no world");
         }
-        java.lang.reflect.Method addTask = null;
-        for (java.lang.reflect.Method m : server.getClass().getMethods()) {
-            Class<?>[] p = m.getParameterTypes();
-            if (p.length == 1 && p[0] == Runnable.class) {
-                addTask = m;
-                break;
-            }
-        }
-        if (addTask == null) {
-            return SocketServer.err("no addScheduledTask");
-        }
         final String command = text.startsWith("/") ? text.substring(1) : text;
-        final StringBuilder out = new StringBuilder();
-        java.util.concurrent.FutureTask<Integer> task =
-            new java.util.concurrent.FutureTask<Integer>(new Callable<Integer>() {
-                @Override
-                public Integer call() throws Exception {
-                    Object mgr = commandManager(server);
-                    java.lang.reflect.Method exec = null;
-                    Class<?> senderIf = cls("net.minecraft.command.ICommandSender");
-                    for (java.lang.reflect.Method m : mgr.getClass().getMethods()) {
-                        Class<?>[] p = m.getParameterTypes();
-                        if (p.length == 2 && p[0] == senderIf && p[1] == String.class) {
-                            exec = m;
-                            break;
-                        }
+        final StringBuffer out = new StringBuffer();
+        long timeoutMs = rawTimeoutMs <= 0 ? 60_000L : Math.max(1000L, Math.min(300_000L, rawTimeoutMs));
+        int result = Mc.syncServer(server, new Callable<Integer>() {
+            @Override
+            public Integer call() throws Exception {
+                Object mgr = commandManager(server);
+                java.lang.reflect.Method exec = null;
+                Class<?> senderIf = cls("net.minecraft.command.ICommandSender");
+                for (java.lang.reflect.Method m : mgr.getClass().getMethods()) {
+                    Class<?>[] p = m.getParameterTypes();
+                    if (p.length == 2 && p[0] == senderIf && p[1] == String.class) {
+                        exec = m;
+                        break;
                     }
-                    if (exec == null) {
-                        throw new IllegalStateException("no executeCommand");
-                    }
-                    Object sender = captureSender(senderIf, server, out);
-                    return (Integer) exec.invoke(mgr, sender, command);
                 }
-            });
-        addTask.invoke(server, task);
-        int result = task.get(10, java.util.concurrent.TimeUnit.SECONDS);
-        // Server truth, RMI-parity: unknown commands / failures yield
-        // success count 0 (vanilla still sends the "Unknown command..."
-        // text to the sender, so output carries the reason).
+                if (exec == null) {
+                    throw new IllegalStateException("no executeCommand");
+                }
+                Object sender = captureSender(senderIf, server, out);
+                return (Integer) exec.invoke(mgr, sender, command);
+            }
+        }, timeoutMs).intValue();
         boolean ok = result > 0;
         String s = out.toString();
         if (s.endsWith("\n")) {
@@ -1085,38 +1062,22 @@ final class Actions {
         }
     }
 
-    private static Object serverWorld(Object server) {
-        // getWorld(int): scan by shape (int -> net.minecraft.world.*).
-        for (java.lang.reflect.Method m : server.getClass().getMethods()) {
-            Class<?>[] ps = m.getParameterTypes();
-            if (ps.length == 1 && ps[0] == int.class
-                && m.getReturnType().getName().startsWith("net.minecraft.world.")) {
-                try {
-                    Object w = m.invoke(server, 0);
-                    if (w != null) {
-                        return w;
-                    }
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        return null;
-    }
-
-    private static int[] playerBlock() {
+    private static int[] serverPlayerBlock(Object server) {
         try {
-            Object p = Mc.player();
-            return new int[] {
-                (int) Math.floor(Mc.d(p, F_POSX)),
-                (int) Math.floor(Mc.d(p, F_POSY)),
-                (int) Math.floor(Mc.d(p, F_POSZ))};
-        } catch (Exception e) {
-            return new int[] {0, 0, 0};
+            Object sp = Mc.serverPlayer(server);
+            if (sp != null) {
+                return new int[] {
+                    (int) Math.floor(Mc.d(sp, F_POSX)),
+                    (int) Math.floor(Mc.d(sp, F_POSY)),
+                    (int) Math.floor(Mc.d(sp, F_POSZ))};
+            }
+        } catch (Exception ignored) {
         }
+        return new int[] {0, 0, 0};
     }
 
-    private static Object playerBlockPos() {
-        int[] b = playerBlock();
+    private static Object serverPlayerBlockPos(Object server) {
+        int[] b = serverPlayerBlock(server);
         try {
             return cls("net.minecraft.util.math.BlockPos")
                 .getConstructor(int.class, int.class, int.class)
@@ -1127,7 +1088,7 @@ final class Actions {
     }
 
     private static Object captureSender(Class<?> senderIf, final Object server,
-            final StringBuilder out) throws Exception {
+            final StringBuffer out) throws Exception {
         final Object clientWorld = ObfuscationReflectionHelper.getPrivateValue(
             (Class) cls("net.minecraft.client.Minecraft"),
             Mc.minecraft(), "field_71441_e");
@@ -1183,7 +1144,7 @@ final class Actions {
                     // the client copy). Client world is the fallback.
                     if (p.length == 0
                         && r.getName().equals("net.minecraft.world.World")) {
-                        Object w = serverWorld(server);
+                        Object w = Mc.worldServerForPlayer(server);
                         return w != null ? w : clientWorld;
                     }
                     // getPosition()/getPositionVector(): the player's block
@@ -1191,11 +1152,11 @@ final class Actions {
                     // real spot — with one player online both agree).
                     if (p.length == 0 && r.getName()
                             .equals("net.minecraft.util.math.BlockPos")) {
-                        return playerBlockPos();
+                        return serverPlayerBlockPos(server);
                     }
                     if (p.length == 0 && r.getName()
                             .equals("net.minecraft.util.math.Vec3d")) {
-                        int[] b = playerBlock();
+                        int[] b = serverPlayerBlock(server);
                         try {
                             return cls("net.minecraft.util.math.Vec3d")
                                 .getConstructor(double.class, double.class, double.class)
@@ -1225,23 +1186,38 @@ final class Actions {
             });
     }
 
+    static JsonObject join(final String text) throws Exception {
+        return join(text, null);
+    }
+
     // Explicit world join over the socket: loads world now on the client
     // thread (idempotent: already-loaded/joining/pending answer ok, no
-    // relaunch). Empty text = the world the boot countdown is about to
-    // join, else the same chain as boot (file/env/prop) so an early
-    // caller cannot hijack the reducer-selected world.
-    // Reply carries the folder used plus the join state machine state.
-    static JsonObject join(final String text) throws Exception {
+    // relaunch). Empty text uses the active boot descriptor or TEST_E2EE_FLAT.
+    static JsonObject join(final String text, final Boolean recreateOverride) throws Exception {
+        String trimmed = text != null ? text.trim() : "";
+        String pending = AutoJoin.pendingWorld();
+        AutoJoin.LaunchSpec boot = AutoJoin.resolveBootSpec();
+        final String folder = !trimmed.isEmpty()
+            ? trimmed
+            : (pending != null ? pending : (boot != null && boot.world != null ? boot.world : AutoJoin.DEFAULT_TEST_WORLD));
+        if (folder == null || folder.isEmpty()) {
+            return SocketServer.err("no world");
+        }
+        if (folder.contains("..") || folder.contains("/") || folder.contains("\\") || folder.contains(":")) {
+            return SocketServer.err("invalid world name: " + folder);
+        }
+        if (!AutoJoin.isTestWorldName(folder) && !AutoJoin.worldExistsSafe(folder)) {
+            return SocketServer.err("no such world: " + folder);
+        }
+        final AutoJoin.LaunchSpec spec = AutoJoin.resolveJoinSpec(folder, recreateOverride);
+        String activeBefore = Mc.activeWorldFolderSafe();
+        if (Mc.isInWorldSafe() && (spec.recreate || !spec.world.equals(activeBefore))) {
+            AutoJoin.unloadCurrentWorldAndWait(30_000L);
+        }
         return Mc.sync(new Callable<JsonObject>() {
             @Override
             public JsonObject call() throws Exception {
-                String pending = AutoJoin.pendingWorld();
-                String folder = text != null && !text.trim().isEmpty()
-                    ? text.trim() : pending != null ? pending : AutoJoin.joinFolder();
-                if (folder == null) {
-                    return SocketServer.err("no world");
-                }
-                AutoJoin.Result r = AutoJoin.requestJoin(folder);
+                AutoJoin.Result r = AutoJoin.requestJoin(spec);
                 if (!r.ok) {
                     JsonObject o = SocketServer.err(r.err);
                     o.addProperty("state", r.state);
@@ -1259,13 +1235,13 @@ final class Actions {
                 o.addProperty("state", r.state);
                 return o;
             }
-        });
+        }, 15_000L);
     }
 
-    // Lock-free client snapshot + best-effort in-world pos/inv: never throws
-    // when player == null and never deadlocks on modal StartupQuery screens.
+    // Lock-free client snapshot + best-effort in-world pos/inv/world/player:
+    // never throws when player == null and never deadlocks on modal screens.
     static JsonObject state() throws Exception {
-        return state(true);
+        return state(false);
     }
 
     static JsonObject state(final boolean withShot) throws Exception {
@@ -1290,13 +1266,26 @@ final class Actions {
         boolean focused = Telemetry.isFocused();
         boolean mouseGrabbed = Telemetry.isMouseGrabbed();
         boolean ticking = Telemetry.isTickingNow();
+        boolean serverRunning = Mc.integratedServerSafe() != null;
+        boolean playerReady = Telemetry.isPlayerReadyNow(screen, inWorld, paused, ticking);
         String gameplay = Telemetry.gameplayState(screen, inWorld, paused, minimized, ticking);
         String shotPath = withShot ? Telemetry.requestScreenshot(false) : null;
         String notice = Telemetry.activeNotice();
 
         JsonObject o = SocketServer.ok();
+        o.addProperty("version", AgentMod.VERSION);
+        o.addProperty("bootId", AgentMod.BOOT_ID);
+        o.addProperty("uptimeMs", System.currentTimeMillis() - AgentMod.BOOT_AT_MS);
+        try {
+            o.add("perf", PerfMonitor.stateSnapshot());
+        } catch (Throwable ignored) {
+        }
         o.addProperty("inWorld", inWorld);
         o.addProperty("fmlLoaded", fmlLoaded);
+        o.addProperty("serverRunning", serverRunning);
+        o.addProperty("playerReady", playerReady);
+        o.addProperty("worldSettleMs", Telemetry.worldSettleMs());
+        o.addProperty("lookLocked", LookHold.isBlockLocked());
         o.addProperty("screen", screen);
         JsonArray btnArr = new JsonArray();
         for (int i = 0; i < buttons.size(); i++) {
@@ -1331,6 +1320,7 @@ final class Actions {
         } else {
             o.add("screenshot", JsonNull.INSTANCE);
         }
+        o.add("crafttweaker", Telemetry.craftTweakerStatusJson());
 
         if (inWorld && (ticking || paused) && !"GuiConfirmation".equals(screen) && !"GuiNotification".equals(screen)) {
             try {
@@ -1338,6 +1328,7 @@ final class Actions {
                     @Override
                     @SuppressWarnings({"unchecked", "rawtypes"})
                     public JsonObject call() throws Exception {
+                        Object mc = Mc.minecraft();
                         Object p = Mc.player();
                         double x = Mc.d(p, F_POSX);
                         double y = Mc.d(p, F_POSY);
@@ -1346,10 +1337,15 @@ final class Actions {
                         float pitch = Mc.f(p, F_PITCH);
                         java.lang.reflect.Method gh = p.getClass().getMethod(M_GETHEALTH);
                         float health = ((Number) gh.invoke(p)).floatValue();
+                        String playerName = String.valueOf(p.getClass().getMethod("func_70005_c_").invoke(p));
+                        int dim = ((Number) ObfuscationReflectionHelper.getPrivateValue(
+                            (Class) Mc.entityClass(), p, "field_71093_bK")).intValue();
+
                         Object invPlayer = ObfuscationReflectionHelper.getPrivateValue(
                             (Class) cls("net.minecraft.entity.player.EntityPlayer"), p, "field_71071_by");
                         List<Object> main = (List<Object>) ObfuscationReflectionHelper.getPrivateValue(
                             (Class) cls("net.minecraft.entity.player.InventoryPlayer"), invPlayer, F_MAININV);
+
                         JsonObject pos = new JsonObject();
                         pos.addProperty("x", x);
                         pos.addProperty("y", y);
@@ -1357,8 +1353,59 @@ final class Actions {
                         pos.addProperty("yaw", yaw);
                         pos.addProperty("pitch", pitch);
                         pos.addProperty("health", health);
+
+                        JsonObject playerObj = new JsonObject();
+                        playerObj.addProperty("name", playerName);
+                        playerObj.addProperty("alive", health > 0.0f);
+                        playerObj.addProperty("x", x);
+                        playerObj.addProperty("y", y);
+                        playerObj.addProperty("z", z);
+                        playerObj.addProperty("yaw", yaw);
+                        playerObj.addProperty("pitch", pitch);
+                        playerObj.addProperty("health", health);
+                        playerObj.addProperty("dimension", dim);
+
+                        JsonObject worldObj = new JsonObject();
+                        String folder = Mc.activeWorldFolderSafe();
+                        if (folder != null) {
+                            worldObj.addProperty("folder", folder);
+                            worldObj.addProperty("isTestWorld", AutoJoin.isTestWorldName(folder));
+                        } else {
+                            worldObj.addProperty("isTestWorld", false);
+                        }
+                        worldObj.addProperty("dimension", dim);
+                        try {
+                            Object cw = ObfuscationReflectionHelper.getPrivateValue(
+                                (Class) Class.forName("net.minecraft.client.Minecraft"), mc, "field_71441_e");
+                            Object srv = Mc.integratedServerSafe();
+                            Object sw = srv != null ? Mc.worldServerForPlayer(srv) : null;
+                            Object wRef = sw != null ? sw : cw;
+                            if (wRef != null) {
+                                Object wi = wRef.getClass().getMethod("func_72912_H").invoke(wRef);
+                                Object wt = wi.getClass().getMethod("func_76067_t").invoke(wi);
+                                worldObj.addProperty("worldType",
+                                    String.valueOf(wt.getClass().getMethod("func_77127_a").invoke(wt)));
+                                Object diff = wRef.getClass().getMethod("func_175659_aa").invoke(wRef);
+                                if (diff != null) {
+                                    worldObj.addProperty("difficulty", String.valueOf(diff));
+                                }
+                                Object gm = wi.getClass().getMethod("func_76077_q").invoke(wi);
+                                if (gm != null) {
+                                    worldObj.addProperty("gameMode", String.valueOf(gm));
+                                }
+                                Object gr = wRef.getClass().getMethod("func_82736_K").invoke(wRef);
+                                boolean mobSpawn = ((Boolean) gr.getClass()
+                                    .getMethod("func_82766_b", String.class)
+                                    .invoke(gr, "doMobSpawning")).booleanValue();
+                                worldObj.addProperty("doMobSpawning", mobSpawn);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+
                         JsonObject w = new JsonObject();
                         w.add("pos", pos);
+                        w.add("player", playerObj);
+                        w.add("world", worldObj);
                         JsonArray arr = new JsonArray();
                         for (int i = 0; i < main.size(); i++) {
                             arr.add(slotJson(main.get(i)));
@@ -1368,6 +1415,8 @@ final class Actions {
                     }
                 }, 400L);
                 o.add("pos", worldData.get("pos"));
+                o.add("player", worldData.get("player"));
+                o.add("world", worldData.get("world"));
                 o.add("inv", worldData.get("inv"));
                 return o;
             } catch (Throwable syncErr) {
@@ -1377,8 +1426,179 @@ final class Actions {
             o.addProperty("syncStalled", true);
         }
         o.add("pos", JsonNull.INSTANCE);
+        o.add("player", JsonNull.INSTANCE);
+        o.add("world", JsonNull.INSTANCE);
         o.add("inv", new JsonArray());
         return o;
+    }
+
+    private static double[] faceOffsets(String face) {
+        String f = face == null ? "center" : face.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("up".equals(f) || "top".equals(f)) {
+            return new double[] {0.5, 0.95, 0.5};
+        }
+        if ("down".equals(f) || "bottom".equals(f)) {
+            return new double[] {0.5, 0.05, 0.5};
+        }
+        if ("north".equals(f)) {
+            return new double[] {0.5, 0.5, 0.05};
+        }
+        if ("south".equals(f)) {
+            return new double[] {0.5, 0.5, 0.95};
+        }
+        if ("west".equals(f)) {
+            return new double[] {0.05, 0.5, 0.5};
+        }
+        if ("east".equals(f)) {
+            return new double[] {0.95, 0.5, 0.5};
+        }
+        return new double[] {0.5, 0.5, 0.5};
+    }
+
+    static JsonObject look(final JsonObject req) throws Exception {
+        if (SocketServer.rb(req, "unlock")) {
+            return lookunlock();
+        }
+        final boolean hasCoords = req.has("x") && !req.get("x").isJsonNull()
+            && req.has("y") && !req.get("y").isJsonNull()
+            && req.has("z") && !req.get("z").isJsonNull();
+        final boolean hasYawPitch = req.has("yaw") && !req.get("yaw").isJsonNull()
+            && req.has("pitch") && !req.get("pitch").isJsonNull();
+        if (!hasCoords && !hasYawPitch) {
+            return SocketServer.err("look requires (x, y, z) or (yaw, pitch) or unlock:true");
+        }
+        final boolean lock = SocketServer.rb(req, "lock");
+        final double[] off = faceOffsets(SocketServer.rs(req, "face"));
+        final double rx = hasCoords ? SocketServer.rn(req, "x") + off[0] : 0;
+        final double ry = hasCoords ? SocketServer.rn(req, "y") + off[1] : 0;
+        final double rz = hasCoords ? SocketServer.rn(req, "z") + off[2] : 0;
+        final double yaw = hasYawPitch ? SocketServer.rn(req, "yaw") : 0;
+        final double pitch = hasYawPitch ? SocketServer.rn(req, "pitch") : 0;
+
+        Mc.sync(new Callable<JsonObject>() {
+            @Override
+            public JsonObject call() throws Exception {
+                if (hasCoords) {
+                    if (lock) {
+                        LookHold.lockPoint(rx, ry, rz);
+                    } else {
+                        float[] ang = LookHold.anglesTo(rx, ry, rz);
+                        LookHold.armTargetAngles(ang[0], ang[1]);
+                    }
+                } else {
+                    LookHold.armTargetAngles(yaw, pitch);
+                }
+                RawHold.refreshMouseOver();
+                return SocketServer.ok();
+            }
+        });
+        // Give the client loop up to ~2 ticks if raw Mouse delta needs to drain.
+        try {
+            Thread.sleep(100L);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        return Mc.sync(new Callable<JsonObject>() {
+            @Override
+            public JsonObject call() throws Exception {
+                RawHold.refreshMouseOver();
+                float[] h = LookHold.head();
+                JsonObject o = SocketServer.ok();
+                o.addProperty("yaw", h[0]);
+                o.addProperty("pitch", h[1]);
+                o.addProperty("locked", LookHold.isBlockLocked());
+                if (hasCoords) {
+                    o.addProperty("x", rx);
+                    o.addProperty("y", ry);
+                    o.addProperty("z", rz);
+                }
+                o.addProperty("hover", RawHold.mopLast);
+                return o;
+            }
+        }, 15_000L);
+    }
+
+    static JsonObject lookunlock() throws Exception {
+        return Mc.sync(new Callable<JsonObject>() {
+            @Override
+            public JsonObject call() {
+                LookHold.unlock();
+                return LookHold.statusJson();
+            }
+        }, 15_000L);
+    }
+
+    static JsonObject click(final JsonObject req) throws Exception {
+        final String rawBtn = SocketServer.rs(req, "button").toLowerCase(java.util.Locale.ROOT);
+        final int btn;
+        if ("left".equals(rawBtn) || "lmb".equals(rawBtn) || "attack".equals(rawBtn) || "0".equals(rawBtn)) {
+            btn = 0;
+        } else if ("right".equals(rawBtn) || "rmb".equals(rawBtn) || "use".equals(rawBtn) || "1".equals(rawBtn)) {
+            btn = 1;
+        } else if (req.has("button") && req.get("button").isJsonPrimitive() && req.get("button").getAsJsonPrimitive().isNumber()) {
+            btn = (int) SocketServer.rn(req, "button") == 1 ? 1 : 0;
+        } else {
+            return SocketServer.err("button must be left/right (0/1)");
+        }
+        final int holdTicks = Math.max(1, req.has("holdTicks") ? (int) SocketServer.rn(req, "holdTicks") : 1);
+        final boolean sneak = SocketServer.rb(req, "sneak");
+        final boolean hasCoords = req.has("x") && !req.get("x").isJsonNull()
+            && req.has("y") && !req.get("y").isJsonNull()
+            && req.has("z") && !req.get("z").isJsonNull();
+
+        int aimDelay = 1;
+        if (hasCoords) {
+            look(req);
+            aimDelay = 3;
+        } else if (sneak) {
+            aimDelay = 2; // let keyBindSneak apply 1 tick before button press
+        }
+
+        final int firedBefore = RawHold.fired.get();
+        long waitMs = Math.max(5000L, (aimDelay + holdTicks) * 75L + 2000L);
+        boolean completed = RawHold.performClick(btn, aimDelay, holdTicks, sneak, waitMs);
+
+        JsonObject post = Mc.sync(new Callable<JsonObject>() {
+            @Override
+            public JsonObject call() {
+                RawHold.refreshMouseOver();
+                JsonObject o = SocketServer.ok();
+                o.addProperty("button", btn == 0 ? "left" : "right");
+                o.addProperty("holdTicks", holdTicks);
+                o.addProperty("fired", Math.max(0, RawHold.fired.get() - firedBefore));
+                o.addProperty("screen", Mc.screenNameSafe());
+                o.addProperty("hover", RawHold.mopLast);
+                return o;
+            }
+        }, 15_000L);
+        if (!completed) {
+            post.addProperty("ok", false);
+            post.addProperty("err", "click timed out waiting for client tick");
+        }
+        return post;
+    }
+
+    static JsonObject nbt(final JsonObject req) throws Exception {
+        String kind = SocketServer.rs(req, "kind").toLowerCase(java.util.Locale.ROOT);
+        if ("block".equals(kind)) {
+            int x = (int) SocketServer.rn(req, "x");
+            int y = (int) SocketServer.rn(req, "y");
+            int z = (int) SocketServer.rn(req, "z");
+            boolean target = SocketServer.rb(req, "target");
+            return NbtOps.nbtBlock(x, y, z, target);
+        }
+        if ("entity".equals(kind)) {
+            String uuid = SocketServer.rs(req, "uuid");
+            String type = SocketServer.rs(req, "type");
+            double radius = SocketServer.rn(req, "radius");
+            boolean target = SocketServer.rb(req, "target");
+            return NbtOps.nbtEntity(uuid, type, radius, target);
+        }
+        if ("item".equals(kind)) {
+            String slot = SocketServer.rs(req, "slot");
+            return NbtOps.nbtItem(slot);
+        }
+        return SocketServer.err("nbt kind must be block, entity, or item");
     }
 
     // One ItemStack as JsonElement (null element per empty slot).

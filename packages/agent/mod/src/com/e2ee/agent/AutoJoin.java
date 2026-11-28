@@ -1,6 +1,10 @@
 package com.e2ee.agent;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import java.io.File;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -13,21 +17,12 @@ import net.minecraftforge.fml.common.ObfuscationReflectionHelper;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
 
-// Boot-time world auto-join, owned by the mod. Triggered two ways:
-// explicit socket `join` or the first menu screen (covers GUI launches).
-// World resolution: join arg, then -De2ee.world (deprecated: Prism never
-// delivers it — OverrideJavaArgs=false; kept for manual tooling), then
-// E2EE_FORCE_WORLD env, then <gameDir>/e2ee-world.txt.
-//
-// State machine: IDLE -> PENDING -> JOINING -> LOADED, or FAILED (retryable).
-// PENDING is a settle delay armed at the main menu: the join fires only
-// after MENU_DELAY_NANOS wall-clock AND MENU_MIN_TICKS client ticks, so a
-// stalled tick loop can never fire it early. Boot auto-join is one-shot
-// (`bootAutoJoinDone`): returning to the menu after quitting a world never
-// joins again. A manual join detected while PENDING cancels the countdown.
-// join is idempotent: LOADED answers already-loaded, PENDING/joining answer
-// as such, neither relaunching. The world file is consumed (deleted) on the
-// JOINING -> LOADED transition so a stale file can never hijack a later boot.
+/**
+ * Boot-time world auto-join & ephemeral flat test world generator.
+ * Reads <gameDir>/e2ee-world.json (fallback: E2EE_FORCE_WORLD env, e2ee-world.txt).
+ * Default test world: TEST_E2EE_FLAT, recreated from scratch (WorldType.FLAT,
+ * SURVIVAL, NORMAL difficulty, gamerule doMobSpawning=false) unless disabled.
+ */
 final class AutoJoin {
     private static final int ST_IDLE = 0;
     private static final int ST_JOINING = 1;
@@ -35,16 +30,32 @@ final class AutoJoin {
     private static final int ST_FAILED = 3;
     private static final int ST_PENDING = 4;
 
-    private static final long MENU_DELAY_NANOS = 5_000_000_000L;
+    static final String DEFAULT_TEST_WORLD = "TEST_E2EE_FLAT";
+    private static final String FLAT_PRESET = "3;minecraft:bedrock,2*minecraft:dirt,minecraft:grass;1;";
+    private static final long MENU_DELAY_NANOS = 3_000_000_000L;
     private static final int MENU_MIN_TICKS = 20;
     private static final String MC = "net.minecraft.client.Minecraft";
 
+    static final class LaunchSpec {
+        String world = DEFAULT_TEST_WORLD;
+        boolean recreate = true;
+        boolean flat = true;
+        String gameMode = "SURVIVAL";
+        String difficulty = "NORMAL";
+        boolean doMobSpawning = false;
+        boolean menu = false;
+    }
+
     private static volatile int state = ST_IDLE;
     private static volatile String targetWorld = null;
+    private static volatile LaunchSpec queuedSpec = null;
+    private static volatile LaunchSpec activeSpec = null;
+    private static volatile boolean rulesApplied = false;
+    private static volatile boolean rulesInFlight = false;
+    private static volatile int rulesAttempts = 0;
     private static volatile long armedAtNanos = 0;
     private static volatile long armedAtTick = 0;
     private static volatile boolean bootAutoJoinDone = false;
-    private static volatile String queuedLaunchWorld = null;
     private static volatile boolean launchInProgress = false;
     private static long clientTicks = 0;
 
@@ -58,7 +69,6 @@ final class AutoJoin {
         }
     }
 
-    // World the boot countdown will join, or null when no delay is armed.
     static String pendingWorld() {
         return state == ST_PENDING ? targetWorld : null;
     }
@@ -67,8 +77,13 @@ final class AutoJoin {
         return state == ST_JOINING ? targetWorld : null;
     }
 
+    static boolean areTestRulesReady() {
+        LaunchSpec spec = activeSpec;
+        return spec == null || !isTestWorldName(spec.world) || rulesApplied;
+    }
+
     private static void logTransition(String transition, String world, String detail) {
-        com.google.gson.JsonObject o = new com.google.gson.JsonObject();
+        JsonObject o = new JsonObject();
         o.addProperty("state", transition);
         if (world != null) {
             o.addProperty("world", world);
@@ -92,8 +107,6 @@ final class AutoJoin {
         }
         Object gui;
         try {
-            // Reflective: the return type is an obfuscated MC class that
-            // javac cannot resolve; the Forge method name itself is stable.
             gui = e.getClass().getMethod("getGui").invoke(e);
         } catch (Exception ex) {
             return;
@@ -105,11 +118,18 @@ final class AutoJoin {
             bootAutoJoinDone = true;
             return;
         }
-        String world = joinFolder();
-        if (world == null) {
+        LaunchSpec spec = resolveBootSpec();
+        if (spec == null) {
             return;
         }
-        armPending(world);
+        if (spec.menu) {
+            bootAutoJoinDone = true;
+            consumeWorldFiles();
+            AgentMod.LOG.info("E2EE-AGENT menu-only boot requested; staying at main menu");
+            logTransition("menu", null, "menu=true");
+            return;
+        }
+        armPending(spec);
     }
 
     @SubscribeEvent
@@ -118,19 +138,26 @@ final class AutoJoin {
             return;
         }
         clientTicks++;
-        String queued = queuedLaunchWorld;
-        if (queued != null) {
-            queuedLaunchWorld = null;
-            launchNow(queued);
+        Mc.drainModalQueue();
+        LaunchSpec next = queuedSpec;
+        if (next != null) {
+            queuedSpec = null;
+            launchNow(next);
             return;
         }
         if (state == ST_PENDING) {
             pollPending();
         } else if (state == ST_JOINING) {
             pollJoining();
-        } else if (state == ST_LOADED && !isWorldLoadedNow() && !isIntegratedServerRunningNow()) {
-            state = ST_IDLE;
-            targetWorld = null;
+        } else if (state == ST_LOADED) {
+            if (!isWorldLoadedNow() && !isIntegratedServerRunningNow()) {
+                state = ST_IDLE;
+                targetWorld = null;
+                activeSpec = null;
+                rulesApplied = false;
+            } else if (!rulesApplied && activeSpec != null) {
+                applyTestWorldRulesOnce(activeSpec);
+            }
         }
     }
 
@@ -146,12 +173,12 @@ final class AutoJoin {
         if (clientTicks - armedAtTick < MENU_MIN_TICKS) {
             return;
         }
-        String world = targetWorld;
+        LaunchSpec spec = activeSpec;
         clearPending();
-        if (world == null) {
+        if (spec == null || spec.world == null) {
             return;
         }
-        Result r = requestJoin(world);
+        Result r = requestJoin(spec);
         if (!r.ok) {
             AgentMod.LOG.warn("E2EE-AGENT menu join deferred (" + r.err + ")");
         }
@@ -159,7 +186,7 @@ final class AutoJoin {
 
     private static void pollJoining() {
         if (!isWorldLoadedNow()) {
-            if (!launchInProgress && queuedLaunchWorld == null && !isIntegratedServerRunningNow()) {
+            if (!launchInProgress && queuedSpec == null && !isIntegratedServerRunningNow()) {
                 String failedWorld = targetWorld;
                 state = ST_FAILED;
                 targetWorld = null;
@@ -171,18 +198,22 @@ final class AutoJoin {
         state = ST_LOADED;
         AgentMod.LOG.info("E2EE-AGENT world loaded: " + targetWorld);
         logTransition("loaded", targetWorld, null);
-        consumeWorldFile();
+        if (activeSpec != null) {
+            applyTestWorldRulesOnce(activeSpec);
+        }
+        consumeWorldFiles();
     }
 
-    private static synchronized void armPending(String world) {
-        targetWorld = world;
+    private static synchronized void armPending(LaunchSpec spec) {
+        activeSpec = spec;
+        targetWorld = spec.world;
         armedAtNanos = System.nanoTime();
         armedAtTick = clientTicks;
         state = ST_PENDING;
         bootAutoJoinDone = true;
-        AgentMod.LOG.info("E2EE-AGENT delaying auto-join of " + world
-            + " (" + (MENU_DELAY_NANOS / 1_000_000_000L) + "s)");
-        logTransition("pending", world, null);
+        AgentMod.LOG.info("E2EE-AGENT delaying auto-join of " + spec.world
+            + " (recreate=" + spec.recreate + ", " + (MENU_DELAY_NANOS / 1_000_000_000L) + "s)");
+        logTransition("pending", spec.world, "recreate=" + spec.recreate);
     }
 
     private static synchronized void clearPending() {
@@ -204,68 +235,160 @@ final class AutoJoin {
         }
     }
 
-    // Resolve the world: -De2ee.world (deprecated, see class note),
-    // E2EE_FORCE_WORLD env, then reducer-written e2ee-world.txt.
-    // The winning source is logged (debug) so a wrong world is traceable.
-    static String joinFolder() {
-        return joinFolder(true);
+    static LaunchSpec defaultTestSpec(String worldName, Boolean recreateOverride) {
+        LaunchSpec spec = new LaunchSpec();
+        String w = worldName != null && !worldName.trim().isEmpty() ? worldName.trim() : DEFAULT_TEST_WORLD;
+        spec.world = w;
+        boolean isTest = isTestWorldName(w);
+        spec.flat = isTest;
+        boolean noRecreate = "1".equals(System.getenv("E2EE_NO_RECREATE"));
+        spec.recreate = recreateOverride != null ? (recreateOverride.booleanValue() && isTest) : (isTest && !noRecreate);
+        spec.gameMode = "SURVIVAL";
+        spec.difficulty = "NORMAL";
+        spec.doMobSpawning = false;
+        spec.menu = false;
+        return spec;
     }
 
-    static String joinFolder(boolean logSource) {
-        String world = System.getProperty("e2ee.world");
-        if (world != null && !world.trim().isEmpty()) {
-            if (logSource) {
-                AgentMod.LOG.debug("E2EE-AGENT join source: -De2ee.world (deprecated)");
-            }
-            return world.trim();
+    static boolean isTestWorldName(String name) {
+        return name != null && name.regionMatches(true, 0, "TEST_", 0, 5);
+    }
+
+    static LaunchSpec resolveBootSpec() {
+        if ("1".equals(System.getenv("E2EE_MENU"))) {
+            LaunchSpec m = new LaunchSpec();
+            m.menu = true;
+            m.world = null;
+            m.recreate = false;
+            return m;
         }
-        world = System.getenv("E2EE_FORCE_WORLD");
-        if (world != null && !world.trim().isEmpty()) {
-            if (logSource) {
-                AgentMod.LOG.debug("E2EE-AGENT join source: E2EE_FORCE_WORLD env");
+        File dir = Mc.gameDirSafe();
+        File jsonFile = new File(dir, "e2ee-world.json");
+        if (jsonFile.isFile()) {
+            try {
+                String raw = new String(Files.readAllBytes(jsonFile.toPath()), StandardCharsets.UTF_8);
+                JsonObject obj = new JsonParser().parse(raw).getAsJsonObject();
+                LaunchSpec spec = new LaunchSpec();
+                spec.menu = obj.has("menu") && obj.get("menu").getAsBoolean();
+                if (spec.menu) {
+                    spec.world = null;
+                    spec.recreate = false;
+                    return spec;
+                }
+                String w = obj.has("world") && !obj.get("world").isJsonNull() ? obj.get("world").getAsString().trim() : "";
+                spec.world = w.isEmpty() ? DEFAULT_TEST_WORLD : w;
+                boolean isTest = isTestWorldName(spec.world);
+                boolean noRecreate = "1".equals(System.getenv("E2EE_NO_RECREATE"));
+                spec.recreate = !noRecreate && (obj.has("recreate") ? (obj.get("recreate").getAsBoolean() && isTest) : isTest);
+                spec.flat = obj.has("flat") ? obj.get("flat").getAsBoolean() : isTest;
+                spec.gameMode = obj.has("gameMode") ? obj.get("gameMode").getAsString() : "SURVIVAL";
+                spec.difficulty = obj.has("difficulty") ? obj.get("difficulty").getAsString() : "NORMAL";
+                spec.doMobSpawning = obj.has("doMobSpawning") && obj.get("doMobSpawning").getAsBoolean();
+                return spec;
+            } catch (Exception e) {
+                AgentMod.LOG.warn("E2EE-AGENT e2ee-world.json unreadable: " + e);
             }
-            return world.trim();
         }
+        String envWorld = System.getenv("E2EE_FORCE_WORLD");
+        if (envWorld != null && !envWorld.trim().isEmpty()) {
+            return defaultTestSpec(envWorld.trim(), null);
+        }
+        File txtFile = new File(dir, "e2ee-world.txt");
+        if (txtFile.isFile()) {
+            try {
+                List<String> lines = Files.readAllLines(txtFile.toPath(), StandardCharsets.UTF_8);
+                String line = lines.isEmpty() ? "" : lines.get(0).trim();
+                if (!line.isEmpty()) {
+                    return defaultTestSpec(line, null);
+                }
+            } catch (Exception e) {
+                AgentMod.LOG.warn("E2EE-AGENT e2ee-world.txt unreadable: " + e);
+            }
+        }
+        return null;
+    }
+
+    static void unloadCurrentWorldAndWait(long timeoutMs) throws Exception {
+        LookHold.unlock();
         try {
-            Object mc = Mc.minecraft();
-            File dir = (File) ObfuscationReflectionHelper.getPrivateValue(
-                (Class) Class.forName(MC),
-                mc, "field_71412_D");
-            File f = new File(dir, "e2ee-world.txt");
-            if (!f.isFile()) {
-                if (logSource) {
-                    AgentMod.LOG.debug("E2EE-AGENT join source: none");
+            Mc.sync(new java.util.concurrent.Callable<Void>() {
+                @Override
+                public Void call() throws Exception {
+                    Object mc = Mc.minecraft();
+                    Object world = ObfuscationReflectionHelper.getPrivateValue(
+                        (Class) Class.forName(MC), mc, "field_71441_e");
+                    if (world != null) {
+                        try {
+                            world.getClass().getMethod("func_72882_A").invoke(world); // sendQuittingDisconnectingPacket
+                        } catch (Throwable ignored) {
+                        }
+                        mc.getClass().getMethod("func_71403_a",
+                            Class.forName("net.minecraft.client.multiplayer.WorldClient"))
+                            .invoke(mc, new Object[] {null});
+                    }
+                    try {
+                        Class<?> guiScreenCls = Class.forName("net.minecraft.client.gui.GuiScreen");
+                        Object mainMenu = Class.forName("net.minecraft.client.gui.GuiMainMenu")
+                            .getConstructor().newInstance();
+                        mc.getClass().getMethod("func_147108_a", guiScreenCls).invoke(mc, mainMenu);
+                    } catch (Throwable ignored) {
+                    }
+                    return null;
                 }
-                return null;
-            }
-            // readAllLines (not Scanner) so no FD survives on Windows and
-            // blocks the later delete of the consumed world file.
-            List<String> lines = Files.readAllLines(f.toPath(), StandardCharsets.UTF_8);
-            String line = lines.isEmpty() ? "" : lines.get(0).trim();
-            if (line.isEmpty()) {
-                if (logSource) {
-                    AgentMod.LOG.debug("E2EE-AGENT join source: none (empty file)");
+            }, 25_000L);
+            Object srv = Mc.integratedServerSafe();
+            if (srv != null) {
+                try {
+                    srv.getClass().getMethod("func_71263_m").invoke(srv); // initiateShutdown
+                } catch (Throwable ignored) {
                 }
-                return null;
             }
-            if (logSource) {
-                AgentMod.LOG.debug("E2EE-AGENT join source: e2ee-world.txt");
+            long deadline = System.currentTimeMillis() + Math.max(2000L, timeoutMs);
+            while (System.currentTimeMillis() < deadline && (Mc.integratedServerSafe() != null || isWorldLoadedNow())) {
+                Thread.sleep(200L);
             }
-            return line;
-        } catch (Exception e) {
-            if (logSource) {
-                AgentMod.LOG.warn("E2EE-AGENT world file unreadable: " + e);
+            if (Mc.integratedServerSafe() != null || isWorldLoadedNow()) {
+                throw new IllegalStateException("timed out unloading current world after " + timeoutMs + "ms");
             }
-            return null;
+        } finally {
+            resetStateForRecreate();
         }
     }
 
-    // Validate and queue folderName to launch on the next client tick so
-    // socket `join` returns immediately instead of blocking Mc.sync across
-    // launchIntegratedServer and StartupQuery modals.
-    static synchronized Result requestJoin(String folderName) {
+    static boolean worldExistsSafe(String folder) {
+        try {
+            return worldExists(Mc.minecraft(), folder);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static LaunchSpec resolveJoinSpec(String folderName, Boolean recreateOverride) {
+        LaunchSpec spec = resolveBootSpec();
+        String trimmed = folderName != null ? folderName.trim() : "";
+        if (spec == null || spec.menu || (!trimmed.isEmpty() && !trimmed.equals(spec.world))) {
+            return defaultTestSpec(trimmed, recreateOverride);
+        }
+        if (recreateOverride != null) {
+            spec.recreate = recreateOverride.booleanValue() && isTestWorldName(spec.world);
+        }
+        return spec;
+    }
+
+    static synchronized Result requestJoin(String folderName, Boolean recreateOverride) {
+        return requestJoin(resolveJoinSpec(folderName, recreateOverride));
+    }
+
+    static synchronized Result requestJoin(LaunchSpec spec) {
+        if (spec == null || spec.world == null || spec.world.trim().isEmpty()) {
+            return new Result(false, "failed", "empty world name");
+        }
+        String folderName = spec.world.trim();
+        if (folderName.contains("..") || folderName.contains("/") || folderName.contains("\\") || folderName.contains(":")) {
+            return new Result(false, "failed", "invalid world name: " + folderName);
+        }
         if (state == ST_PENDING) {
-            if (folderName.equals(targetWorld)) {
+            if (folderName.equals(targetWorld) && activeSpec != null && activeSpec.recreate == spec.recreate) {
                 return new Result(true, "pending", null);
             }
             clearPending();
@@ -277,7 +400,7 @@ final class AutoJoin {
             state = ST_IDLE;
         }
         if (state == ST_JOINING && !isWorldLoadedNow()) {
-            if (!launchInProgress && queuedLaunchWorld == null && !isIntegratedServerRunningNow()) {
+            if (!launchInProgress && queuedSpec == null && !isIntegratedServerRunningNow()) {
                 state = ST_FAILED;
                 targetWorld = null;
             } else {
@@ -293,16 +416,16 @@ final class AutoJoin {
             if (isWorldLoadedNow()) {
                 state = ST_LOADED;
                 targetWorld = Mc.activeWorldFolderSafe();
-                consumeWorldFile();
+                consumeWorldFiles();
                 return new Result(true, "already-loaded", null);
             }
             if (isIntegratedServerRunningNow()) {
-                // Someone else started a world load; just watch it without overwriting its folder name.
                 targetWorld = Mc.activeWorldFolderSafe();
                 state = ST_JOINING;
                 return new Result(true, "joining", null);
             }
-            if (!worldExists(mc, folderName)) {
+            boolean canCreate = isTestWorldName(folderName);
+            if (!canCreate && !worldExists(mc, folderName)) {
                 state = ST_FAILED;
                 return new Result(false, "failed", "no such world: " + folderName);
             }
@@ -310,29 +433,34 @@ final class AutoJoin {
                 state = ST_FAILED;
                 return new Result(false, "failed", "no launch method");
             }
+            activeSpec = spec;
+            rulesApplied = false;
+            rulesAttempts = 0;
             targetWorld = folderName;
             state = ST_JOINING;
-            queuedLaunchWorld = folderName;
-            AgentMod.LOG.info("E2EE-AGENT auto-joining " + folderName);
-            logTransition("joining", folderName, null);
+            queuedSpec = spec;
+            boolean willRecreate = spec.recreate && canCreate;
+            AgentMod.LOG.info("E2EE-AGENT auto-joining " + folderName + " (recreate=" + willRecreate + ")");
+            logTransition("joining", folderName, "recreate=" + willRecreate);
             return new Result(true, "joining", null);
         } catch (Exception e) {
             state = ST_FAILED;
             targetWorld = null;
-            queuedLaunchWorld = null;
+            queuedSpec = null;
             return new Result(false, "failed", "join failed: " + e);
         }
     }
 
     // Must run on the Client thread without holding AutoJoin.class monitor.
-    private static void launchNow(String folderName) {
+    private static void launchNow(LaunchSpec spec) {
+        String folderName = spec.world;
         launchInProgress = true;
         try {
             Object mc = Mc.minecraft();
             if (isWorldLoadedNow()) {
                 state = ST_LOADED;
                 targetWorld = Mc.activeWorldFolderSafe();
-                consumeWorldFile();
+                consumeWorldFiles();
                 return;
             }
             if (isIntegratedServerRunningNow()) {
@@ -347,8 +475,33 @@ final class AutoJoin {
                 logTransition("failed", folderName, "no launch method");
                 return;
             }
+            Object settings = null;
+            boolean shouldRecreate = spec.recreate && isTestWorldName(folderName);
+            if (shouldRecreate) {
+                File saveDir = new File(new File(Mc.gameDirSafe(), "saves"), folderName);
+                for (int attempt = 0; attempt < 5 && saveDir.exists(); attempt++) {
+                    deleteRecursive(saveDir);
+                    if (saveDir.exists()) {
+                        try {
+                            Thread.sleep(100L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+                if (saveDir.exists()) {
+                    state = ST_FAILED;
+                    targetWorld = null;
+                    logTransition("failed", folderName, "could not delete existing save dir");
+                    return;
+                }
+                settings = buildFlatWorldSettings(spec);
+            } else if (!worldExists(mc, folderName) && isTestWorldName(folderName)) {
+                settings = buildFlatWorldSettings(spec);
+            }
             try {
-                target.invoke(mc, folderName, folderName, (Object) null);
+                target.invoke(mc, folderName, folderName, settings);
             } catch (Exception e) {
                 state = ST_FAILED;
                 targetWorld = null;
@@ -369,18 +522,153 @@ final class AutoJoin {
         }
     }
 
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    static Object buildFlatWorldSettings(LaunchSpec spec) throws Exception {
+        Class<?> wsClass = Class.forName("net.minecraft.world.WorldSettings");
+        Class<?> gtClass = Class.forName("net.minecraft.world.GameType");
+        Class<?> wtClass = Class.forName("net.minecraft.world.WorldType");
+        Object gameType = Enum.valueOf((Class) gtClass,
+            "CREATIVE".equalsIgnoreCase(spec.gameMode) ? "CREATIVE" : "SURVIVAL");
+        Object worldType = null;
+        if (spec.flat) {
+            try {
+                Field flatF = wtClass.getField("field_77138_c");
+                worldType = flatF.get(null);
+            } catch (Throwable ignored) {
+                worldType = wtClass.getMethod("func_77130_a", String.class).invoke(null, "flat");
+            }
+        } else {
+            worldType = wtClass.getMethod("func_77130_a", String.class).invoke(null, "default");
+        }
+        Constructor<?> ctor = wsClass.getConstructor(long.class, gtClass, boolean.class, boolean.class, wtClass);
+        Object settings = ctor.newInstance(Long.valueOf(0L), gameType, Boolean.FALSE, Boolean.FALSE, worldType);
+        try {
+            wsClass.getMethod("func_77166_b").invoke(settings); // enableCommands
+        } catch (Throwable ignored) {
+        }
+        if (spec.flat) {
+            try {
+                wsClass.getMethod("func_82750_a", String.class).invoke(settings, FLAT_PRESET); // setGeneratorOptions
+            } catch (Throwable ignored) {
+            }
+        }
+        return settings;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void applyTestWorldRulesOnce(final LaunchSpec spec) {
+        if (rulesApplied || rulesInFlight) {
+            return;
+        }
+        final Object server = Mc.integratedServerSafe();
+        if (server == null) {
+            return;
+        }
+        if (Mc.serverPlayer(server) == null) {
+            return;
+        }
+        if (!isTestWorldName(spec.world)) {
+            rulesApplied = true;
+            return;
+        }
+        rulesInFlight = true;
+        try {
+            if (!spec.menu) {
+                try {
+                    Actions.nopause();
+                    if ("GuiIngameMenu".equals(Mc.screenNameSafe())) {
+                        Actions.close();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            Mc.postServer(server, new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Object w = Mc.worldServerForPlayer(server);
+                        if (w == null) {
+                            return;
+                        }
+                        boolean diffOk = false;
+                        try {
+                            Class<?> diffCls = Class.forName("net.minecraft.world.EnumDifficulty");
+                            Object diff = Enum.valueOf((Class) diffCls,
+                                spec.difficulty != null ? spec.difficulty.toUpperCase() : "NORMAL");
+                            server.getClass().getMethod("func_147139_a", diffCls).invoke(server, diff);
+                            diffOk = true;
+                        } catch (Throwable t) {
+                            AgentMod.LOG.warn("E2EE-AGENT failed setting difficulty: " + t);
+                        }
+                        boolean mobOk = false;
+                        try {
+                            Object gr = w.getClass().getMethod("func_82736_K").invoke(w);
+                            gr.getClass().getMethod("func_82764_b", String.class, String.class)
+                                .invoke(gr, "doMobSpawning", spec.doMobSpawning ? "true" : "false");
+                            mobOk = true;
+                        } catch (Throwable t) {
+                            AgentMod.LOG.warn("E2EE-AGENT failed setting doMobSpawning: " + t);
+                        }
+                        if (spec.recreate && isTestWorldName(spec.world)) {
+                            try {
+                                w.getClass().getMethod("func_72877_b", long.class).invoke(w, Long.valueOf(1000L));
+                                Object wi = w.getClass().getMethod("func_72912_H").invoke(w);
+                                wi.getClass().getMethod("func_76084_b", boolean.class).invoke(wi, Boolean.FALSE);
+                                wi.getClass().getMethod("func_76069_a", boolean.class).invoke(wi, Boolean.FALSE);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        if (diffOk && mobOk) {
+                            rulesApplied = true;
+                            AgentMod.LOG.info("E2EE-AGENT configured world rules (difficulty=" + spec.difficulty
+                                + ", doMobSpawning=" + spec.doMobSpawning + ")");
+                        } else if (++rulesAttempts >= 5) {
+                            rulesApplied = true;
+                            AgentMod.LOG.warn("E2EE-AGENT gave up applying world rules after " + rulesAttempts + " attempts");
+                        }
+                    } finally {
+                        rulesInFlight = false;
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            rulesInFlight = false;
+            AgentMod.LOG.warn("E2EE-AGENT failed scheduling test-world rules: " + t);
+        }
+    }
+
+    static boolean deleteRecursive(File f) {
+        if (f == null || !f.exists()) {
+            return true;
+        }
+        File[] children = f.listFiles();
+        if (children != null) {
+            for (int i = 0; i < children.length; i++) {
+                deleteRecursive(children[i]);
+            }
+        }
+        return f.delete();
+    }
+
+    static void resetStateForRecreate() {
+        state = ST_IDLE;
+        targetWorld = null;
+        queuedSpec = null;
+        rulesApplied = false;
+        rulesInFlight = false;
+        rulesAttempts = 0;
+    }
+
     private static Method findLaunchMethod(Object mc) {
         try {
             Method m = mc.getClass().getMethod("func_71371_a", String.class,
                 String.class,
                 Class.forName("net.minecraft.world.WorldSettings"));
-            AgentMod.LOG.debug("E2EE-AGENT launch via func_71371_a");
             return m;
         } catch (Exception e) {
             for (Method m : mc.getClass().getMethods()) {
                 Class<?>[] p = m.getParameterTypes();
                 if (p.length == 3 && p[0] == String.class && p[1] == String.class) {
-                    AgentMod.LOG.debug("E2EE-AGENT launch via shape scan: " + m.getName());
                     return m;
                 }
             }
@@ -403,27 +691,7 @@ final class AutoJoin {
         if (isMenuOrDisconnectedScreen()) {
             return false;
         }
-        try {
-            Object mc = Mc.minecraft();
-            Class<?> c = Class.forName(MC);
-            Object server = ObfuscationReflectionHelper.getPrivateValue(
-                (Class) c, mc, "field_71437_Z");
-            if (server != null) {
-                try {
-                    Object stopped = server.getClass().getMethod("func_71241_aa").invoke(server);
-                    if (Boolean.TRUE.equals(stopped)) {
-                        return false;
-                    }
-                } catch (Throwable ignored) {
-                }
-                return true;
-            }
-            Object flag = ObfuscationReflectionHelper.getPrivateValue(
-                (Class) c, mc, "field_71455_al");
-            return flag instanceof Boolean && ((Boolean) flag).booleanValue();
-        } catch (Exception e) {
-            return false;
-        }
+        return Mc.integratedServerSafe() != null;
     }
 
     private static boolean isMenuOrDisconnectedScreen() {
@@ -435,8 +703,6 @@ final class AutoJoin {
             || "GuiDisconnected".equals(s);
     }
 
-    // Refuse a name with no save on disk: launchIntegratedServer would
-    // silently create a fresh world from a typo or a stale world file.
     private static boolean worldExists(Object mc, String folder) {
         try {
             File dir = (File) ObfuscationReflectionHelper.getPrivateValue(
@@ -447,15 +713,14 @@ final class AutoJoin {
         }
     }
 
-    private static void consumeWorldFile() {
+    private static void consumeWorldFiles() {
         try {
-            Object mc = Mc.minecraft();
-            File dir = (File) ObfuscationReflectionHelper.getPrivateValue(
-                (Class) Class.forName(MC),
-                mc, "field_71412_D");
-            File f = new File(dir, "e2ee-world.txt");
-            if (f.isFile() && f.delete()) {
-                AgentMod.LOG.info("E2EE-AGENT consumed e2ee-world.txt");
+            File dir = Mc.gameDirSafe();
+            for (String name : new String[] {"e2ee-world.json", "e2ee-world.txt"}) {
+                File f = new File(dir, name);
+                if (f.isFile() && f.delete()) {
+                    AgentMod.LOG.info("E2EE-AGENT consumed " + name);
+                }
             }
         } catch (Exception e) {
             AgentMod.LOG.warn("E2EE-AGENT world file not consumed: " + e);

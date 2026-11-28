@@ -3,42 +3,141 @@ package com.e2ee.agent;
 import java.lang.reflect.Method;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
+import net.minecraftforge.fml.common.ObfuscationReflectionHelper;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
 
-// Tick-persistent raw key holds. One-shot setKeyBindState can be wiped by
-// anything rewriting KeyBinding state mid-tick; re-asserting every client
-// tick turns "down" into a real hold. Empty set = no-op. Forge API only.
+// Tick-persistent raw key & mouse button holds. One-shot setKeyBindState can be
+// wiped mid-tick; re-asserting every client tick turns "down" into a real hold.
 final class RawHold {
     private static final Set<Integer> HELD = ConcurrentHashMap.newKeySet();
     private static final String M_KEYSTATE = "func_74510_a";
 
-    // Delayed mouse button events: use() turns the head with raw deltas
-    // (applies over the next 1-2 frames) and must press RMB only AFTER the
-    // turn lands — a same-tick press fires along the OLD ray into the void.
-    // Entries are int[]{button, down(1)/up(0), ticksLeft}.
-    private static final java.util.Queue<int[]> PENDING =
-        new java.util.concurrent.ConcurrentLinkedQueue<int[]>();
+    private static final class PendingEvent {
+        final int button;
+        final boolean down;
+        int ticksLeft;
+        final int holdKeyCode;
+        final int sneakKeyCode;
+        final CountDownLatch latch;
+
+        PendingEvent(int button, boolean down, int ticksLeft, int holdKeyCode, int sneakKeyCode, CountDownLatch latch) {
+            this.button = button;
+            this.down = down;
+            this.ticksLeft = ticksLeft;
+            this.holdKeyCode = holdKeyCode;
+            this.sneakKeyCode = sneakKeyCode;
+            this.latch = latch;
+        }
+    }
+
+    private static final java.util.Queue<PendingEvent> PENDING =
+        new java.util.concurrent.ConcurrentLinkedQueue<PendingEvent>();
 
     static void pressAfter(int button, int ticks) {
-        PENDING.add(new int[] {button, 1, ticks});
+        PENDING.add(new PendingEvent(button, true, ticks, Integer.MIN_VALUE, Integer.MIN_VALUE, null));
     }
 
     static void releaseAfter(int button, int ticks) {
-        PENDING.add(new int[] {button, 0, ticks});
+        PENDING.add(new PendingEvent(button, false, ticks, Integer.MIN_VALUE, Integer.MIN_VALUE, null));
     }
 
-    // Live visibility into the tick queue (no more guessing from logs).
-    static int fired = 0;
+    // Schedule press (+ optional hold KeyBinding and sneak KeyBinding) on client tick thread.
+    static boolean performClick(int button, int delayTicks, int holdTicks, boolean sneak, long timeoutMs) throws Exception {
+        int pressAt = Math.max(1, delayTicks);
+        int dur = Math.max(2, holdTicks);
+        int releaseAt = pressAt + dur;
+        int bindCode = holdTicks > 1 ? mouseKeyCode(button) : Integer.MIN_VALUE;
+        int sneakCode = sneak ? sneakKeyCode() : Integer.MIN_VALUE;
+        CountDownLatch done = new CountDownLatch(1);
+        PENDING.add(new PendingEvent(button, true, pressAt, bindCode, sneakCode, null));
+        PENDING.add(new PendingEvent(button, false, releaseAt, bindCode, sneakCode, done));
+        boolean ok = done.await(timeoutMs, TimeUnit.MILLISECONDS);
+        if (!ok) {
+            if (bindCode != Integer.MIN_VALUE) {
+                set(bindCode, false);
+            }
+            if (sneakCode != Integer.MIN_VALUE) {
+                set(sneakCode, false);
+            }
+            // Schedule an immediate synthetic release in case Mouse/KeyBinding already went down.
+            PENDING.add(new PendingEvent(button, false, 1, bindCode, sneakCode, null));
+        }
+        return ok;
+    }
+
+    private static int sneakKeyCode() {
+        try {
+            Object mc = Mc.minecraft();
+            Object gs = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) Class.forName("net.minecraft.client.Minecraft"), mc, "field_71474_y");
+            Object bind = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) Class.forName("net.minecraft.client.settings.GameSettings"), gs, "field_74311_E");
+            return ((Number) ObfuscationReflectionHelper.getPrivateValue(
+                (Class) Class.forName("net.minecraft.client.settings.KeyBinding"),
+                bind, "field_74512_d")).intValue();
+        } catch (Throwable ignored) {
+            return 42; // LWJGL KEY_LSHIFT fallback
+        }
+    }
+
+    private static int mouseKeyCode(int button) {
+        // LWJGL mouse KeyBinding code in MC 1.12.2 is button - 100 (-100 = LMB, -99 = RMB).
+        try {
+            Object mc = Mc.minecraft();
+            Object gs = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) Class.forName("net.minecraft.client.Minecraft"), mc, "field_71474_y");
+            String field = button == 0 ? "field_74312_F" : "field_74313_G";
+            Object bind = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) Class.forName("net.minecraft.client.settings.GameSettings"), gs, field);
+            return ((Number) ObfuscationReflectionHelper.getPrivateValue(
+                (Class) Class.forName("net.minecraft.client.settings.KeyBinding"),
+                bind, "field_74512_d")).intValue();
+        } catch (Throwable ignored) {
+            return button - 100;
+        }
+    }
+
+    static final java.util.concurrent.atomic.AtomicInteger fired =
+        new java.util.concurrent.atomic.AtomicInteger(0);
     static String mopLast = "never";
 
     static com.google.gson.JsonObject tickState() {
         com.google.gson.JsonObject o = SocketServer.ok();
         o.addProperty("pending", PENDING.size());
-        o.addProperty("fired", fired);
+        o.addProperty("fired", fired.get());
         o.addProperty("mop", mopLast);
         return o;
+    }
+
+    static void clearAll() {
+        PendingEvent ev;
+        while ((ev = PENDING.poll()) != null) {
+            if (ev.latch != null) {
+                ev.latch.countDown();
+            }
+        }
+        if (!HELD.isEmpty()) {
+            final Integer[] codes = HELD.toArray(new Integer[HELD.size()]);
+            HELD.clear();
+            try {
+                Mc.sync(new java.util.concurrent.Callable<Void>() {
+                    @Override
+                    public Void call() throws Exception {
+                        Class<?> kb = Class.forName("net.minecraft.client.settings.KeyBinding");
+                        Method setKb = kb.getMethod(M_KEYSTATE, int.class, boolean.class);
+                        for (int i = 0; i < codes.length; i++) {
+                            setKb.invoke(null, codes[i].intValue(), false);
+                        }
+                        return null;
+                    }
+                }, 5000L);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     static void set(int code, boolean down) {
@@ -62,6 +161,27 @@ final class RawHold {
         }
     }
 
+    static void refreshMouseOver() {
+        try {
+            Object mc = Mc.minecraft();
+            Object er = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) Class.forName("net.minecraft.client.Minecraft"), mc, "field_71460_t");
+            Method mo;
+            try {
+                mo = er.getClass().getMethod("func_78473_a", float.class);
+                mo.invoke(er, 1.0f);
+            } catch (NoSuchMethodException noArg) {
+                mo = er.getClass().getMethod("func_78473_a");
+                mo.invoke(er);
+            }
+            Object mop = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) Class.forName("net.minecraft.client.Minecraft"), mc, "field_71476_x");
+            mopLast = mop == null ? "null(still)" : String.valueOf(mop);
+        } catch (Exception mopFail) {
+            mopLast = "err:" + mopFail;
+        }
+    }
+
     static void holdKeys() {
         if (!HELD.isEmpty()) {
             try {
@@ -75,64 +195,64 @@ final class RawHold {
                 AgentMod.LOG.warn("E2EE-AGENT rawhold failed: " + ex);
             }
         }
-        // Headless compensation: unfocused, the renderer never runs
-        // and vanilla leaves objectMouseOver frozen (null) — a real
-        // focused client would have a fresh crosshair raycast. So
-        // refresh it every tick while clicks are in flight OR the head
-        // is still turning under LookHold (a click may be scheduled
-        // next); the head turn (Mouse deltas) and button events stay
-        // 100% vanilla.
-        if (!PENDING.isEmpty() || LookHold.armed()) {
+        if (!PENDING.isEmpty() || LookHold.armed() || !HELD.isEmpty()) {
             try {
-                try {
-                    Object mc = Mc.minecraft();
-                    Object er = net.minecraftforge.fml.common.ObfuscationReflectionHelper
-                        .getPrivateValue((Class) Class.forName(
-                            "net.minecraft.client.Minecraft"), mc, "field_71460_t");
-                    java.lang.reflect.Method mo;
-                    try {
-                        mo = er.getClass().getMethod("func_78473_a", float.class);
-                        mo.invoke(er, 1.0f);
-                    } catch (NoSuchMethodException noArg) {
-                        mo = er.getClass().getMethod("func_78473_a");
-                        mo.invoke(er);
-                    }
-                    Object mop = net.minecraftforge.fml.common.ObfuscationReflectionHelper
-                        .getPrivateValue((Class) Class.forName(
-                            "net.minecraft.client.Minecraft"), mc, "field_71476_x");
-                    mopLast = mop == null ? "null(still)" : String.valueOf(mop);
-                } catch (Exception mopFail) {
-                    mopLast = "err:" + mopFail;
-                    AgentMod.LOG.warn("E2EE-AGENT mouseover failed: " + mopFail);
+                boolean noGui = "none".equals(Mc.screenNameSafe());
+                if (noGui) {
+                    LookHold.ensureFocus();
+                    refreshMouseOver();
                 }
-                Class<?> mouse;
-                try {
-                    mouse = Class.forName("org.lwjgl.input.Mouse");
-                } catch (ClassNotFoundException e2) {
-                    mouse = Class.forName("org.lwjglx.input.Mouse");
-                }
+                Class<?> mouse = Actions.inputClass("org.lwjgl.input.Mouse", "org.lwjglx.input.Mouse");
+                Class<?> kb = Class.forName("net.minecraft.client.settings.KeyBinding");
+                Method setKb = kb.getMethod(M_KEYSTATE, int.class, boolean.class);
                 Method add;
                 try {
-                    add = mouse.getDeclaredMethod(
-                        "addButtonEvent", int.class, boolean.class);
+                    add = mouse.getDeclaredMethod("addButtonEvent", int.class, boolean.class);
                     add.setAccessible(true);
                 } catch (Exception noEvent) {
                     add = null;
                 }
                 int n = PENDING.size();
                 for (int i = 0; i < n; i++) {
-                    int[] t = PENDING.poll();
-                    if (t == null) {
+                    PendingEvent ev = PENDING.poll();
+                    if (ev == null) {
                         break;
                     }
-                    if (t[2] <= 1) {
-                        if (add != null) {
-                            add.invoke(null, t[0], t[1] == 1);
-                            fired++;
+                    if (ev.sneakKeyCode != Integer.MIN_VALUE && ev.down && ev.ticksLeft <= 2) {
+                        set(ev.sneakKeyCode, true);
+                        setKb.invoke(null, ev.sneakKeyCode, true);
+                    }
+                    if (ev.ticksLeft <= 1) {
+                        if (ev.holdKeyCode != Integer.MIN_VALUE) {
+                            set(ev.holdKeyCode, ev.down);
+                            setKb.invoke(null, ev.holdKeyCode, ev.down);
+                        }
+                        if (ev.sneakKeyCode != Integer.MIN_VALUE && !ev.down) {
+                            set(ev.sneakKeyCode, false);
+                            setKb.invoke(null, ev.sneakKeyCode, false);
+                        }
+                        if (ev.button >= 0) {
+                            if (add != null) {
+                                add.invoke(null, ev.button, ev.down);
+                                fired.incrementAndGet();
+                            } else {
+                                try {
+                                    java.lang.reflect.Field fb = mouse.getDeclaredField("buttons");
+                                    fb.setAccessible(true);
+                                    java.nio.ByteBuffer buf = (java.nio.ByteBuffer) fb.get(null);
+                                    buf.put(ev.button, (byte) (ev.down ? 1 : 0));
+                                    fired.incrementAndGet();
+                                } catch (Throwable bufFail) {
+                                    AgentMod.LOG.warn("E2EE-AGENT mouse click fallback failed: " + bufFail);
+                                }
+                            }
+                        }
+                        if (ev.latch != null) {
+                            ev.latch.countDown();
                         }
                     } else {
-                        t[2]--;
-                        PENDING.add(t);
+                        ev.ticksLeft--;
+                        PENDING.add(ev);
                     }
                 }
             } catch (Exception ex) {
@@ -141,17 +261,6 @@ final class RawHold {
         }
     }
 
-    // IC2 jetpack mirror. IC2's KeyboardClient.sendKeyUpdate runs on START
-    // and reads the PHYSICAL matrix (GameSettings.func_100015_a), so our
-    // flag-level holds never reach it. Running on END (after IC2's send) we
-    // re-assert the jump bit through IC2's own channel when the held set
-    // contains the live jump keycode. Reads IC2.lastKeyState fresh each tick
-    // (it already includes any physically pressed IC2 keys), ORs the jump
-    // bit, and pushes via initiateKeyUpdate + local processKeyUpdate — the
-    // same two calls KeyboardClient itself makes. On release (or a
-    // no-input screen) sends the plain state once to clear. All reflective,
-    // all in try/catch: IC2 absent means silent no-op.
-    // Sneak needs no mirror: IC2.isSneakKeyDown reads player.isSneaking().
     private static boolean ic2Injected = false;
 
     static void mirrorIc2Jump() {
@@ -175,34 +284,28 @@ final class RawHold {
             }
             Class<?> mcClass = Class.forName("net.minecraft.client.Minecraft");
             Object mcObj = mcClass.getMethod("func_71410_x").invoke(null);
-            Object screen = net.minecraftforge.fml.common.ObfuscationReflectionHelper
-                .getPrivateValue((Class) mcClass, mcObj, "field_71462_r");
+            Object screen = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) mcClass, mcObj, "field_71462_r");
             boolean allowed = screen == null;
             if (!allowed) {
                 try {
-                    Class<?> guiClass =
-                        Class.forName("net.minecraft.client.gui.GuiScreen");
-                    allowed = ((Boolean) net.minecraftforge.fml.common
-                        .ObfuscationReflectionHelper.getPrivateValue(
-                            (Class) guiClass, screen, "field_146291_p"))
-                        .booleanValue();
+                    Class<?> guiClass = Class.forName("net.minecraft.client.gui.GuiScreen");
+                    allowed = ((Boolean) ObfuscationReflectionHelper.getPrivateValue(
+                        (Class) guiClass, screen, "field_146291_p")).booleanValue();
                 } catch (Exception e) {
                     allowed = false;
                 }
             }
             int jumpCode = 57;
             try {
-                Class<?> gsClass =
-                    Class.forName("net.minecraft.client.settings.GameSettings");
-                Class<?> kbClass =
-                    Class.forName("net.minecraft.client.settings.KeyBinding");
-                Object gs = net.minecraftforge.fml.common.ObfuscationReflectionHelper
-                    .getPrivateValue((Class) mcClass, mcObj, "field_71474_y");
-                Object jumpBind = net.minecraftforge.fml.common.ObfuscationReflectionHelper
-                    .getPrivateValue((Class) gsClass, gs, "field_74314_A");
-                jumpCode = ((Number) net.minecraftforge.fml.common.ObfuscationReflectionHelper
-                    .getPrivateValue((Class) kbClass, jumpBind, "field_74512_d"))
-                    .intValue();
+                Class<?> gsClass = Class.forName("net.minecraft.client.settings.GameSettings");
+                Class<?> kbClass = Class.forName("net.minecraft.client.settings.KeyBinding");
+                Object gs = ObfuscationReflectionHelper.getPrivateValue(
+                    (Class) mcClass, mcObj, "field_71474_y");
+                Object jumpBind = ObfuscationReflectionHelper.getPrivateValue(
+                    (Class) gsClass, gs, "field_74314_A");
+                jumpCode = ((Number) ObfuscationReflectionHelper.getPrivateValue(
+                    (Class) kbClass, jumpBind, "field_74512_d")).intValue();
             } catch (Exception e) {
                 jumpCode = 57;
             }
@@ -259,10 +362,8 @@ final class RawHold {
         Object platform = ic2.getField("platform").get(inst);
         Object player = platform.getClass().getMethod("getPlayerInstance")
             .invoke(platform);
-        Class<?> epClass =
-            Class.forName("net.minecraft.entity.player.EntityPlayer");
-        keyboard.getClass().getMethod(
-            "processKeyUpdate", epClass, int.class)
+        Class<?> epClass = Class.forName("net.minecraft.entity.player.EntityPlayer");
+        keyboard.getClass().getMethod("processKeyUpdate", epClass, int.class)
             .invoke(keyboard, player, Integer.valueOf(bits));
     }
 }

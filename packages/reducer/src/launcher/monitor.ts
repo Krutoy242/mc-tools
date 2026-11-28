@@ -117,9 +117,11 @@ async function readRecentAgentLogState(mcDir: string, sinceMs = 0): Promise<{ sc
       if (ev.event === 'boot') break
       if (ev.event === 'tick_resume') {
         stalled = false
+        if (!screen && typeof ev.screen === 'string') screen = ev.screen
       }
-      else if (ev.event === 'tick_stall' && !screen) {
-        stalled = true
+      else if (ev.event === 'tick_stall') {
+        if (!screen) stalled = true
+        if (!screen && typeof ev.screen === 'string') screen = ev.screen
       }
       else if (ev.event === 'gui_confirm_blocked' && (!screen || screen === 'GuiConfirmation')) {
         return { screen: 'GuiConfirmation', summary: ev.summary }
@@ -129,6 +131,9 @@ async function readRecentAgentLogState(mcDir: string, sinceMs = 0): Promise<{ sc
       }
       else if (ev.event === 'screen' && !screen && typeof ev.to === 'string') {
         screen = ev.to
+      }
+      else if (ev.event === 'perf' && !screen && typeof ev.screen === 'string') {
+        screen = ev.screen
       }
     }
     catch { /* skip partial line */ }

@@ -30,7 +30,7 @@ Never copy a fresh jar into `mods/` while the game runs: LaunchWrapper
 lazy-loads classes, and a replaced jar reads back 0-byte class data
 (`SideTransformer` AIOOBE), which used to kill the socket thread (now
 guarded by `catch (Throwable)`). Order: kill → PID-zero → build+install →
-start. After any `mc-cmd` world edit, let one autosave (~45 s) pass before
+start. After any `pnpm mc` world edit, let one autosave (~45 s) pass before
 killing, or the edit is lost.
 
 ## Test setup (empty pack)
@@ -38,14 +38,17 @@ killing, or the edit is lost.
 Reduced set, boots in ~40s instead of minutes:
 
 ```bash
-pnpm reducer restart --only "cleanroom-relauncher" "Fugue" "CraftTweaker2" "ZenUtils" "ProbeZS" "e2ee-agent" --detach
+pnpm reducer restart --only "cleanroom-relauncher" "Fugue" "CraftTweaker2" "ZenUtils" "e2ee-agent" --detach
 pnpm reducer ready --wait
 ```
 
-ProbeZS stays for `pnpm mc-cmd`; world auto-join is owned by this mod (socket
-`join` or a one-shot 5 s menu countdown reading `e2ee-world.txt`). Worlds written by
-the full pack stall a reduced set at the missing-registry-entries prompt —
-test on a throwaway copy (`E2EE_FORCE_WORLD`), never on the real save.
+## Client automation (`pnpm mc`)
+
+All live client automation goes directly through `e2ee-agent` (`pnpm mc ...`) — no ProbeZS ZS bridge is required or installed.
+
+- **Boot world descriptor**: Launcher writes `<gameDir>/e2ee-world.json` defaulting to `TEST_E2EE_FLAT` recreated fresh (`WorldType.FLAT`, `SURVIVAL`, `NORMAL`, `doMobSpawning=false`, commands enabled) unless `--world <name>`, `--no-recreate`, or `--menu` is requested; `ready` requires a live player settled for 2 seconds in-world (`--menu` for main menu).
+- **CLI commands**: `pnpm mc status`, `pnpm mc join [world]`, `pnpm mc cmd "<command>"`, `pnpm mc nbt <block|entity|item>`, `pnpm mc inv`, `pnpm mc give`, `pnpm mc take`, `pnpm mc reset [--radius N|--recreate]`, `pnpm mc look <x> <y> <z> [--lock|--unlock]`, `pnpm mc click <left|right> [--at x,y,z] [--hold N] [--sneak]`, `pnpm mc shot`, and `pnpm mc zs check|reload`.
+- **Screenshots**: `state` defaults to `shot: false` so polling stays cheap; run `pnpm mc shot` (or `{ "cmd": "state", "shot": true }` / `{ "cmd": "shot", "temp": true }`) to capture `<gameDir>/.cache/e2ee-agent/screen.png`. When pointing a reduced mod set at an existing full-pack save (`--world`), use a throwaway copy so missing-registry-entries confirmation never strips your main save.
 
 ## Protocol (line JSON over 127.0.0.1:6488, one command per connection)
 
@@ -73,12 +76,18 @@ test on a throwaway copy (`E2EE_FORCE_WORLD`), never on the real save.
 | `{"cmd":"cursorstate"}` | virtual pos vs live vanilla Mouse pos + hold depth |
 | `{"cmd":"cursorslot"}` | slot the open GuiContainer sees under the Mouse (proves hover landed) |
 | `{"cmd":"winv"}` | open container dump: `windowId` + all slots (`null` or `id,n,dmg`) |
-| `{"cmd":"shot"}` | window screenshot: newest PNG as base64 (`file,n,png`) |
+| `{"cmd":"shot","temp":true}` | window screenshot: capture PNG into `<gameDir>/.cache/e2ee-agent/screen.png` (or base64 if `temp:false`) |
 | `{"cmd":"regdump"}` | `Item.REGISTRY` keys: `count` + sorted `ids` |
 | `{"cmd":"stackname","slot":0}` | player-inv slot display name: `id,name,n` |
-| `{"cmd":"cmd","text":"/time query daytime"}` | server command on integrated-server thread (`ok` = vanilla success count > 0, `success`, captured `output`). Runs as console/op (server sender, world 0, player pos) — deliberately NOT the player's command: `@p` etc. resolve console-style |
-| `{"cmd":"state"}` | one-tick snapshot: `pos{x,y,z,yaw,pitch,health}` + `screen` + `inv` |
-| `{"cmd":"join","world":"TEST_EMPTY"}` | load world now on client thread; idempotent (`state`: `pending`/`joining`/`already-loaded`/`failed`), `world` echoed back. Empty `world` = the world armed by the boot countdown, else the boot chain below |
-
-World source order: explicit `join` arg → `-De2ee.world` (DEPRECATED: Prism never delivers it) → `E2EE_FORCE_WORLD` env → `<gameDir>/e2ee-world.txt` (reducer writes it before every launch, mod consumes it after a successful join). A save that does not exist on disk is refused, never silently created.
+| `{"cmd":"cmd","text":"/time query daytime","timeoutMs":60000}` | server command on player's integrated-server world (`ok` = success count > 0, `success`, captured `output`) |
+| `{"cmd":"state","shot":false}` | enriched lock-free snapshot: `version`, `bootId`, `uptimeMs`, `playerReady`, `worldSettleMs`, `world`, `player`, `crafttweaker`, `pos`, `screen`, `inv` |
+| `{"cmd":"join","world":"TEST_E2EE_FLAT","recreate":true}` | load/switch or recreate world on client thread without JVM restart |
+| `{"cmd":"look","x":2,"y":4,"z":0,"lock":true}` | aim gaze via Mouse deltas / headless turn fallback; `"lock":true` tracks target every tick (`lookunlock` clears) |
+| `{"cmd":"click","button":"right","x":2,"y":4,"z":0,"holdTicks":1,"sneak":false}` | genuine LWJGL click with optional aim, `holdTicks`, and `sneak` |
+| `{"cmd":"nbt","kind":"block|entity|item"}` | inspect server-authoritative SNBT + JSON for blocks, entities, or items |
+| `{"cmd":"inv"}` / `"give"` / `"take"` | query inventory or give/take items with compact `items` snapshot logging |
+| `{"cmd":"reset","radius":32}` | fast in-place flat arena reset (`recreate:true` for full save wipe + rejoin) |
+| `{"cmd":"zscheck"}` | live ZenUtils compile + ASM `CheckClassAdapter` + JVM classloader link + `#modloaded` + `#loader mixin` check |
 | `{"cmd":"nopause"}` | disable pause-on-focus-loss (the F3+P flag) for headless tests |
+
+World source order (boot auto-join fires only when one of these exists; `E2EE_MENU=1` stays at the main menu): `<gameDir>/e2ee-world.json` (written fresh before every launch by `@mctools/reducer` and consumed on join) → `E2EE_FORCE_WORLD` env → legacy `e2ee-world.txt`; an explicit socket `join` defaults to `TEST_E2EE_FLAT`.

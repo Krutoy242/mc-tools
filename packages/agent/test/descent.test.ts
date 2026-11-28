@@ -1,10 +1,16 @@
-import { describe, expect, test } from 'vitest'
+import process from 'node:process'
+import { describe, expect, it } from 'vitest'
+
+interface WinvSlot { id?: string }
+interface WinvReply { slots?: Array<WinvSlot | null> }
+interface OkReply { ok?: boolean }
+interface TraceReply { dy: number, my: number }
 
 const { execCmd, sendCommand, state } = await import('../src/index.ts')
 
 // Smooth jetpack descent with a local 100ms decider.
 //
-// Loop: `pnpm --filter @mctools/agent test-descent` from mc-tools/.
+// Run via `pnpm -C mc-tools --filter @mctools/agent exec vitest run test/descent.test.ts` with MC live.
 // Repeatable: pre-checks the suit, ascends ~45 blocks on jetpack thrust,
 // faces down, then lands itself. Watch the y/my/thrust log.
 //
@@ -31,7 +37,7 @@ const MAX_REVIVES = 2
 
 async function pingQuick(): Promise<boolean> {
   try {
-    const r: any = await sendCommand({ cmd: 'ping' }, { timeoutMs: 3000 })
+    const r = await sendCommand({ cmd: 'ping' }, { timeoutMs: 3000 }) as OkReply | undefined
     return r?.ok === true
   }
   catch {
@@ -40,11 +46,11 @@ async function pingQuick(): Promise<boolean> {
 }
 const LIVE = await pingQuick()
 
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
+const sleep = async (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
 
 // Target sink (blocks/tick) by air gap. my is blocks/tick:
 // +0.51 sustained climb, -0.078 standing rest.
-const vstar = (dy: number): number | null => {
+function vstar(dy: number): number | null {
   if (dy > 15) return -0.15 // cruise down ~3 b/s
   if (dy > 4) return -0.06 // approach ~1.2 b/s
   if (dy > 1.2) return -0.025 // flare ~0.5 b/s
@@ -52,7 +58,7 @@ const vstar = (dy: number): number | null => {
 }
 
 describe.skipIf(!LIVE)('jetpack descent', () => {
-  test('decider lands softly, no fall damage (self-reviving)', async () => {
+  it('decider lands softly, no fall damage (self-reviving)', async () => {
     let thrust = false
     const setThrust = async (on: boolean): Promise<void> => {
       if (on === thrust) return
@@ -60,7 +66,10 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
       await sendCommand({ cmd: 'rawkey', code: SPACE, down: on })
     }
     const log: string[] = []
-    const say = (m: string): void => { log.push(m); console.log(m) }
+    const say = (m: string): void => {
+      log.push(m)
+      process.stdout.write(`${m}\n`)
+    }
     // The socket answers long before the just-joined world settles
     // (spawn chunks on a 441-mod pack wedge the client thread past the
     // 5s Mc.sync budget). Poll until state() succeeds, then start.
@@ -75,24 +84,27 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
       }
     }
     const chestOn = async (): Promise<boolean> => {
-      const w: any = await sendCommand({ cmd: 'winv' })
-      return String(w.slots?.[6]?.id ?? '').includes('chestplate')
+      const w = await sendCommand({ cmd: 'winv' }) as WinvReply | undefined
+      return String(w?.slots?.[6]?.id ?? '').includes('chestplate')
     }
 
-    const s0: any = await state()
-    const yaw0 = s0.pos.yaw as number
+    const s0 = await state()
+    if (!s0.pos) throw new Error('pos is null')
+    const playerName = s0.player?.name ?? '@p'
+    const yaw0 = s0.pos.yaw
     // Suit recovery (deaths leave it in a grave): restore the latest
     // backup, or pull it from the inventory onto slot 6. Only the manual
     // equip error remains if both fail.
-    const findSuitWorn = async (): Promise<boolean> => await chestOn()
+    const findSuitWorn = async (): Promise<boolean> => chestOn()
     if (!await findSuitWorn()) {
       say('suit not worn — trying tmg_restore latest')
       try {
-        const r: any = await execCmd('/tmg_restore Krutoy242 latest')
+        const r = await execCmd(`/tmg_restore ${playerName} latest`)
         say(`restore: ${String(r.output ?? r).slice(0, 80)}`)
       }
-      catch (e: any) {
-        say(`restore n/a: ${String(e?.message ?? e).slice(0, 80)}`)
+      catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        say(`restore n/a: ${msg.slice(0, 80)}`)
       }
     }
 
@@ -106,7 +118,10 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
     // verified BEHAVIORALLY via winv deltas (slot emptied/filled).
     const pcenter = (slot: number): [number, number] => {
       if (slot >= 5 && slot <= 8) return [141, 53 + 18 * (slot - 5)]
-      if (slot < 36) { const i = slot - 9; return [141 + 18 * (i % 9), 129 + 18 * Math.floor(i / 9)] }
+      if (slot < 36) {
+        const i = slot - 9
+        return [141 + 18 * (i % 9), 129 + 18 * Math.floor(i / 9)]
+      }
       return [141 + 18 * (slot - 36), 187]
     }
     const pat = async (slot: number): Promise<void> => {
@@ -119,13 +134,13 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
       await pat(from)
       await sendCommand({ cmd: 'cursorclick', button: 0 })
       await sleep(700)
-      let w: any = await sendCommand({ cmd: 'winv' })
-      if ((w.slots ?? [])[from] != null) throw new Error(`pickup failed at slot ${from}`)
+      let w = await sendCommand({ cmd: 'winv' }) as WinvReply | undefined
+      if ((w?.slots ?? [])[from] != null) throw new Error(`pickup failed at slot ${from}`)
       await pat(to)
       await sendCommand({ cmd: 'cursorclick', button: 0 })
       await sleep(700)
-      w = await sendCommand({ cmd: 'winv' })
-      if ((w.slots ?? [])[to] == null) throw new Error(`place failed at slot ${to}`)
+      w = await sendCommand({ cmd: 'winv' }) as WinvReply | undefined
+      if ((w?.slots ?? [])[to] == null) throw new Error(`place failed at slot ${to}`)
     }
     const openInv = async (): Promise<void> => {
       await sendCommand({ cmd: 'rawkey', code: 18, down: true })
@@ -133,7 +148,7 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
       await sendCommand({ cmd: 'rawkey', code: 18, down: false })
       for (let i = 0; i < 10; i++) {
         await sleep(500)
-        const s: any = await state()
+        const s = await state()
         if (String(s.screen).includes('Inventory')) return
         if (i === 9) throw new Error('inventory did not open')
       }
@@ -143,11 +158,11 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
     // fires it all at once and the head snaps (usually up). Re-aim down
     // after every close in this flow; yaw never changes by itself.
     const faceDown = async (): Promise<void> => {
-      await sendCommand({ cmd: 'look', yaw: yaw0, pitch: -80 })
+      await sendCommand({ cmd: 'look', yaw: yaw0, pitch: 80 })
     }
     const findSuit = async (): Promise<number> => {
-      const w: any = await sendCommand({ cmd: 'winv' })
-      const slots: any[] = w.slots ?? []
+      const w = await sendCommand({ cmd: 'winv' }) as WinvReply | undefined
+      const slots = w?.slots ?? []
       for (let s = 9; s < slots.length; s++) {
         if (String(slots[s]?.id ?? '').includes('chestplate')) return s
       }
@@ -156,9 +171,9 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
     say('CHARGE: unequip, drop, energize, re-equip')
     await openInv()
     {
-      const w: any = await sendCommand({ cmd: 'winv' })
-      const slots: any[] = w.slots ?? []
-      const t = slots.slice(9, 36).findIndex((s: any) => s == null)
+      const w = await sendCommand({ cmd: 'winv' }) as WinvReply | undefined
+      const slots = w?.slots ?? []
+      const t = slots.slice(9, 36).findIndex(s => s == null)
       if (t < 0) throw new Error('no empty main-inventory slot for the suit')
       await dragDrop(6, 9 + t) // armor -> main inventory
     }
@@ -167,11 +182,11 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
     await faceDown() // backlog snap after GUI steering
     {
       // Move to an empty hotbar slot, select it, Q-drop at our feet.
-      const w: any = await sendCommand({ cmd: 'winv' })
-      const slots: any[] = w.slots ?? []
-      const from = slots.findIndex((s: any, i: number) => i >= 9 && i < 36 && String(s?.id ?? '').includes('chestplate'))
+      const w = await sendCommand({ cmd: 'winv' }) as WinvReply | undefined
+      const slots = w?.slots ?? []
+      const from = slots.findIndex((s, i) => i >= 9 && i < 36 && String(s?.id ?? '').includes('chestplate'))
       if (from < 0) throw new Error('suit lost after unequip?!')
-      const hb = slots.findIndex((s: any, i: number) => i >= 36 && i < 45 && s == null)
+      const hb = slots.findIndex((s, i) => i >= 36 && i < 45 && s == null)
       if (hb < 0) throw new Error('no empty hotbar slot')
       await openInv()
       await dragDrop(from, hb)
@@ -188,7 +203,7 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
       await sleep(1000)
     }
     {
-      const ch: any = await execCmd('/entitydata @e[type=Item,r=4] {Item:{tag:{EnergizedEnergy:40000000}}}')
+      const ch = await execCmd('/entitydata @e[type=Item,r=4] {Item:{tag:{EnergizedEnergy:40000000}}}')
       if (!ch.ok) throw new Error(`charge merge failed: ${ch.output}`)
       say(`CHARGE merged: ${String(ch.output).slice(0, 100)}`)
     }
@@ -208,15 +223,15 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
     }
     say('CHARGE ok: suit full (40M) and worn')
 
-    const sChg: any = await state()
-    const hp0 = sChg.pos.health as number
+    const sChg = await state()
+    const hp0 = sChg.pos?.health ?? 20
 
     // --- Pre-check 1: thrust exists. Full ON from the ground, must climb.
-    say(`PRE y=${(s0.pos.y as number).toFixed(1)} hp=${hp0}`)
+    say(`PRE y=${s0.pos.y.toFixed(1)} hp=${hp0}`)
     await setThrust(true)
     await sleep(2500)
-    const sPre: any = await state()
-    if ((sPre.pos.y as number) - (s0.pos.y as number) < 5) {
+    const sPre = await state()
+    if ((sPre.pos?.y ?? 0) - s0.pos.y < 5) {
       await setThrust(false)
       throw new Error('no thrust in 2.5s — charge the suit (EnergizedEnergy) and retry')
     }
@@ -229,9 +244,8 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
     const hoverClear = async (): Promise<boolean> => {
       for (let i = 0; i < 6; i++) {
         await sleep(500)
-        const h: any = await Promise.all([state(), sendCommand({ cmd: 'trace' })]).then(
-          ([s, t]: any[]) => ({ dy: t.dy as number, my: t.my as number }))
-        if (h.dy <= 1.5 || h.my < -0.4) return true // falling or landed
+        const [, t] = await Promise.all([state(), sendCommand({ cmd: 'trace' }) as Promise<TraceReply>])
+        if (t.dy <= 1.5 || t.my < -0.4) return true // falling or landed
       }
       return false
     }
@@ -255,20 +269,21 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
     // default 45). Low phases first (+10): even total thrust loss from
     // +10 costs a few hearts, not a grave.
     const H = Number(process.env.DESCENT_HEIGHT ?? 45)
-    const yBase = (s0.pos.y as number)
+    const yBase = s0.pos.y
     say(`ASCENT target +${H}`)
     await setThrust(true)
     const tAsc = Date.now()
     for (;;) {
       await sleep(250) // tight poll: 12 b/s climb overshoots badly on 1s polls
-      const s: any = await state()
-      if ((s.pos.y as number) - yBase >= H) break
+      const s = await state()
+      if ((s.pos?.y ?? 0) - yBase >= H) break
       if (Date.now() - tAsc > 30000) throw new Error('ascent stalled — suit died mid-climb')
     }
-    const apex: any = await state()
-    const ax = apex.pos.x as number
-    const ay = apex.pos.y as number
-    const az = apex.pos.z as number
+    const apex = await state()
+    if (!apex.pos) throw new Error('apex pos is null')
+    const ax = apex.pos.x
+    const ay = apex.pos.y
+    const az = apex.pos.z
     // Face down for the whole descent leg, then prove hover is off:
     // a hang here would waste the whole run orbitalside.
     await sendCommand({ cmd: 'look', yaw: yaw0, pitch: -80 })
@@ -284,21 +299,21 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
       await sendCommand({ cmd: 'guibtn', label: 'Respawn' })
       for (let i = 0; i < 20; i++) {
         await sleep(500)
-        const s: any = await state()
+        const s = await state()
         if (s.screen === 'none') break
         if (i === 19) throw new Error('respawn did not return to the world')
       }
-      const r: any = await execCmd('/tmg_restore Krutoy242 latest')
+      const r = await execCmd(`/tmg_restore ${playerName} latest`)
       if (!r.ok || !String(r.output ?? '').includes('restored')) {
         throw new Error(`tmg_restore failed: ${r.output}`)
       }
       if (!await chestOn()) throw new Error('restore did not bring the chestplate back')
-      const tp: any = await execCmd(`/tp Krutoy242 ${ax.toFixed(1)} ${ay.toFixed(1)} ${az.toFixed(1)}`)
+      const tp = await execCmd(`/tp ${playerName} ${ax.toFixed(1)} ${ay.toFixed(1)} ${az.toFixed(1)}`)
       if (!tp.ok) throw new Error(`tp back to apex failed: ${tp.output}`)
       await sleep(500)
       // Respawn resets the head — face down again for the descent leg.
-      const rs: any = await state()
-      await sendCommand({ cmd: 'look', yaw: rs.pos.yaw, pitch: -80 })
+      const rs = await state()
+      if (rs.pos) await sendCommand({ cmd: 'look', yaw: rs.pos.yaw, pitch: -80 })
       say(`REVIVE #${revives} ok: gear restored, back at apex`)
     }
 
@@ -312,13 +327,13 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
     let lastHang = Date.now()
     for (;;) {
       const tick = Date.now()
-      const [s, t]: any[] = await Promise.all([state(), sendCommand({ cmd: 'trace' })])
-      const y = s.pos.y as number
-      const my = t.my as number
-      const dy = t.dy as number
-      const hp = s.pos.health as number
-      const yaw = s.pos.yaw as number
-      const pitch = s.pos.pitch as number
+      const [s, t] = await Promise.all([state(), sendCommand({ cmd: 'trace' }) as Promise<TraceReply>])
+      const y = s.pos?.y ?? 0
+      const my = t.my
+      const dy = t.dy
+      const hp = s.pos?.health ?? 0
+      const yaw = s.pos?.yaw ?? 0
+      const pitch = s.pos?.pitch ?? 0
       if (String(s.screen ?? '').includes('GameOver') || hp <= 0) {
         say(`DIED y=${y.toFixed(1)} — recovering`)
         await recover()
@@ -326,7 +341,7 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
       }
       const v = vstar(dy)
       if (v === null) break // touchdown zone
-      let want: any = thrust
+      let want: boolean = thrust
       if (my < -0.3) want = true // emergency: falling fast, thrust now
       else if (my < v - 0.02) want = true
       else if (my > v + 0.02) want = false
@@ -341,7 +356,8 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
           await hoverOff('descent')
           hangMs = 0
         }
-      } else {
+      }
+      else {
         hangMs = 0
       }
       lastHang = tick
@@ -364,9 +380,9 @@ describe.skipIf(!LIVE)('jetpack descent', () => {
     await setThrust(false)
     say('TOUCHDOWN — thrust cut, settling')
     await sleep(1500)
-    const s1: any = await state()
-    const hp1 = s1.pos.health as number
-    say(`DOWN y=${(s1.pos.y as number).toFixed(1)} yaw=${(s1.pos.yaw as number).toFixed(0)} pitch=${(s1.pos.pitch as number).toFixed(0)} hp=${hp0}->${hp1} flips=${flips} revives=${revives}`)
+    const s1 = await state()
+    const hp1 = s1.pos?.health ?? 0
+    say(`DOWN y=${(s1.pos?.y ?? 0).toFixed(1)} yaw=${(s1.pos?.yaw ?? 0).toFixed(0)} pitch=${(s1.pos?.pitch ?? 0).toFixed(0)} hp=${hp0}->${hp1} flips=${flips} revives=${revives}`)
     expect(String(s1.screen ?? '').includes('GameOver')).toBe(false)
     expect(hp1).toBeGreaterThanOrEqual(hp0)
   }, 420000)

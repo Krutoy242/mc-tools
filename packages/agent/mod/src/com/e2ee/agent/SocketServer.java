@@ -127,7 +127,7 @@ public class SocketServer {
         JsonElement run(JsonObject req) throws Exception;
     }
 
-    static final Gson GSON = new Gson();
+    static final Gson GSON = new com.google.gson.GsonBuilder().disableHtmlEscaping().create();
 
     static JsonObject ok() {
         JsonObject o = new JsonObject();
@@ -146,7 +146,7 @@ public class SocketServer {
     // a silent 0/""/false that drives the game somewhere unintended).
     // Explicit isJsonPrimitive: Gson coerces some non-scalars instead of
     // throwing (observed: [1] as double passed), so the type gate is ours.
-    private static String rs(JsonObject req, String key) {
+    static String rs(JsonObject req, String key) {
         if (!req.has(key) || req.get(key).isJsonNull()) {
             return "";
         }
@@ -160,7 +160,7 @@ public class SocketServer {
         }
     }
 
-    private static double rn(JsonObject req, String key) {
+    static double rn(JsonObject req, String key) {
         if (!req.has(key) || req.get(key).isJsonNull()) {
             return 0;
         }
@@ -174,7 +174,7 @@ public class SocketServer {
         }
     }
 
-    private static boolean rb(JsonObject req, String key) {
+    static boolean rb(JsonObject req, String key) {
         if (!req.has(key) || req.get(key).isJsonNull()) {
             return false;
         }
@@ -186,6 +186,10 @@ public class SocketServer {
         } catch (RuntimeException e) {
             throw new IllegalArgumentException("bad arg: " + key);
         }
+    }
+
+    static boolean hasVal(JsonObject req, String key) {
+        return req.has(key) && !req.get(key).isJsonNull();
     }
 
     private static final Map<String, Handler> HANDLERS = handlers();
@@ -229,9 +233,36 @@ public class SocketServer {
         m.put("regdump", req -> Actions.regdump());
         m.put("stackname", req -> Actions.stackname(
             (int) rn(req, "slot")));
-        m.put("cmd", req -> Actions.cmd(rs(req, "text")));
-        m.put("state", req -> Actions.state(!req.has("shot") || rb(req, "shot")));
-        m.put("join", req -> Actions.join(rs(req, "world")));
+        m.put("cmd", req -> Actions.cmd(
+            rs(req, "text"),
+            hasVal(req, "timeoutMs") ? (long) rn(req, "timeoutMs") : 60_000L));
+        m.put("state", req -> Actions.state(hasVal(req, "shot") && rb(req, "shot")));
+        m.put("join", req -> Actions.join(
+            rs(req, "world"),
+            hasVal(req, "recreate") ? Boolean.valueOf(rb(req, "recreate")) : null));
+        m.put("look", req -> Actions.look(req));
+        m.put("lookunlock", req -> Actions.lookunlock());
+        m.put("click", req -> Actions.click(req));
+        m.put("nbt", req -> Actions.nbt(req));
+        m.put("inv", req -> NbtOps.invSummary());
+        m.put("give", req -> NbtOps.giveItem(
+            rs(req, "item"),
+            hasVal(req, "count") ? (int) rn(req, "count") : 1,
+            (int) rn(req, "meta"),
+            rs(req, "nbt")));
+        m.put("take", req -> NbtOps.takeItem(
+            rs(req, "item"),
+            hasVal(req, "slot") ? (int) rn(req, "slot") : -1,
+            hasVal(req, "count") ? (int) rn(req, "count") : -1,
+            hasVal(req, "meta") ? (int) rn(req, "meta") : -1));
+        m.put("reset", req -> hasVal(req, "recreate") && rb(req, "recreate")
+            ? NbtOps.resetRecreate(rs(req, "world"))
+            : NbtOps.resetInPlace((int) rn(req, "radius")));
+        m.put("zscheck", req -> ZsCheck.run(
+            rs(req, "loader"),
+            !hasVal(req, "mixins") || rb(req, "mixins"),
+            !hasVal(req, "modloaded") || rb(req, "modloaded")));
+        m.put("perf", req -> PerfMonitor.handle(req));
         return java.util.Collections.unmodifiableMap(m);
     }
 
@@ -243,31 +274,70 @@ public class SocketServer {
             return GSON.toJson(err("unknown cmd"));
         }
         long t0 = System.nanoTime();
+        boolean trackPerf = "cmd".equals(cmd) || "zscheck".equals(cmd)
+            || "join".equals(cmd) || "reset".equals(cmd) || "regdump".equals(cmd);
+        PerfMonitor.Snap perfBefore = trackPerf ? PerfMonitor.mark() : null;
         try {
             JsonElement res = h.run(req);
             long ms = (System.nanoTime() - t0) / 1_000_000L;
+            JsonObject perf = perfDelta(perfBefore);
+            if (perf != null && res instanceof JsonObject) {
+                ((JsonObject) res).add("perf", perf);
+            }
             boolean okRes = res != null && res.isJsonObject()
                 && (!res.getAsJsonObject().has("ok") || res.getAsJsonObject().get("ok").getAsBoolean());
-            if (!"ping".equals(cmd) || !okRes) {
+            if ((!"ping".equals(cmd) && !"state".equals(cmd)) || !okRes) {
                 JsonObject entry = new JsonObject();
                 entry.addProperty("cmd", cmd);
                 entry.addProperty("ok", okRes);
                 entry.addProperty("ms", ms);
+                if (!"state".equals(cmd)) {
+                    JsonObject argsCopy = new JsonObject();
+                    for (Map.Entry<String, JsonElement> ev : req.entrySet()) {
+                        if (!"cmd".equals(ev.getKey())) {
+                            argsCopy.add(ev.getKey(), ev.getValue());
+                        }
+                    }
+                    if (argsCopy.size() > 0) {
+                        entry.add("args", argsCopy);
+                    }
+                }
                 if (!okRes && res != null && res.isJsonObject() && res.getAsJsonObject().has("err")) {
                     entry.add("err", res.getAsJsonObject().get("err"));
+                }
+                if (perf != null) {
+                    entry.add("perf", perf);
                 }
                 AgentLog.log("socket", entry);
             }
             return GSON.toJson(res);
-        } catch (IllegalArgumentException e) {
+        } catch (Throwable e) {
             long ms = (System.nanoTime() - t0) / 1_000_000L;
+            String errMsg = e.getMessage() != null && !e.getMessage().isEmpty()
+                ? e.getMessage()
+                : String.valueOf(e);
             JsonObject entry = new JsonObject();
             entry.addProperty("cmd", cmd);
             entry.addProperty("ok", false);
             entry.addProperty("ms", ms);
-            entry.addProperty("err", e.getMessage());
+            entry.addProperty("err", errMsg);
+            JsonObject perf = perfDelta(perfBefore);
+            if (perf != null) {
+                entry.add("perf", perf);
+            }
             AgentLog.log("socket", entry);
-            return GSON.toJson(err(e.getMessage()));
+            return GSON.toJson(err(errMsg));
+        }
+    }
+
+    private static JsonObject perfDelta(PerfMonitor.Snap before) {
+        if (before == null) {
+            return null;
+        }
+        try {
+            return PerfMonitor.commandDelta(before, PerfMonitor.mark());
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 }

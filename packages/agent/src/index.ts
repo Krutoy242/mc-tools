@@ -1,2 +1,28 @@
-export { agentPort, sendCommand, waitForAgent, type AgentOptions } from './client.ts'
-export { execCmd, state, type AgentState, type AgentPos, type CmdResult } from './cmd.ts'
+export { type AgentOptions, agentPort, DEFAULT_PORT, sendCommand, waitForAgent } from './client.ts'
+export {
+  type AgentCtInfo,
+  type AgentInvSlot,
+  type AgentPlayerInfo,
+  type AgentPos,
+  type AgentState,
+  type AgentWorldInfo,
+  clickMouse,
+  type ClickRequest,
+  type CmdResult,
+  execCmd,
+  getInv,
+  giveItem,
+  joinWorld,
+  lookAt,
+  type LookRequest,
+  lookUnlock,
+  type NbtRequest,
+  readNbt,
+  resetWorld,
+  state,
+  takeItem,
+  takeShot,
+  zsCheck,
+  type ZsCheckResult,
+  type ZsDiagnostic,
+} from './cmd.ts'

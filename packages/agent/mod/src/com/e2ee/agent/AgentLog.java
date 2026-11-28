@@ -13,8 +13,8 @@ import java.util.Map;
 
 /**
  * Eternal self-trimming JSONL logger for automation-only events in logs/e2ee-agent.jsonl.
- * Never duplicates debug.log; tracks screen transitions, tick stalls, auto-join,
- * modal confirmations, and socket commands.
+ * Tracks boot, screen transitions, tick stalls, auto-join, modal confirmations,
+ * world resets, inventory changes, zscheck results, and socket commands.
  */
 final class AgentLog {
     private static final long MAX_BYTES = 100L * 1024L * 1024L;
@@ -40,6 +40,7 @@ final class AgentLog {
             }
             JsonObject entry = new JsonObject();
             entry.addProperty("ts", Instant.now().toString());
+            entry.addProperty("bootId", AgentMod.BOOT_ID);
             entry.addProperty("event", event);
             if (fields != null) {
                 for (Map.Entry<String, JsonElement> e : fields.entrySet()) {
@@ -108,7 +109,13 @@ final class AgentLog {
             try {
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (Exception ignored) {
-                Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                try {
+                    Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                } catch (Exception moveDenied) {
+                    // Windows fallback when another reader holds an open handle without FILE_SHARE_DELETE.
+                    byte[] kept = Files.readAllBytes(tmp.toPath());
+                    Files.write(file.toPath(), kept, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+                }
             }
         } finally {
             try {

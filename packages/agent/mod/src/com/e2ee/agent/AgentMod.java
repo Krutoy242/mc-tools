@@ -1,5 +1,6 @@
 package com.e2ee.agent;
 
+import java.util.UUID;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.common.Mod.EventHandler;
 import net.minecraftforge.fml.common.SidedProxy;
@@ -17,7 +18,9 @@ import org.apache.logging.log4j.Logger;
 public class AgentMod {
     public static final String MODID = "e2eeagent";
     public static final String NAME = "E2EE Client Agent";
-    public static final String VERSION = "0.2";
+    public static final String VERSION = "0.3.0";
+    public static final String BOOT_ID = UUID.randomUUID().toString().substring(0, 8);
+    public static final long BOOT_AT_MS = System.currentTimeMillis();
 
     public static Logger LOG;
 
@@ -30,7 +33,7 @@ public class AgentMod {
     @EventHandler
     public void preInit(FMLPreInitializationEvent event) {
         LOG = event.getModLog();
-        LOG.info("E2EE-AGENT preInit");
+        LOG.info("E2EE-AGENT preInit bootId=" + BOOT_ID);
     }
 
     @EventHandler

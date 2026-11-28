@@ -3,7 +3,7 @@ import { mctoolsAlias } from '../../vitest.shared'
 
 export default defineConfig({
   resolve: { alias: mctoolsAlias },
-  test: {
+  test   : {
     coverage: {
       provider: 'v8',
       include : ['src/**/*.{ts,tsx}'],

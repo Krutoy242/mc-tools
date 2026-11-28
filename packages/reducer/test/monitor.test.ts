@@ -341,6 +341,23 @@ describe('stall reporting (a frozen boot must not read as progress)', () => {
     expect(v2.reason).toContain('real stall foo:bar')
   })
 
+  it('probeReadyNow uses the screen from a current-boot perf event for stall diagnosis', async () => {
+    const log = [
+      JSON.stringify({ ts: '2026-11-27T11:00:00Z', event: 'boot', version: '0.3' }),
+      JSON.stringify({ ts: '2026-11-27T11:01:00Z', event: 'perf', screen: 'GuiConfirmation' }),
+    ].join('\n')
+    const dir = mkMc({
+      'logs/debug.log'       : '[FML]: Forge Mod Loader has successfully loaded 4 mods\n',
+      'logs/e2ee-agent.jsonl': log,
+    })
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(join(dir, 'logs/debug.log'), old, old)
+    const v = await probeReadyNow(dir, { pattern: /joined the game/i }, fakeLauncher(1))
+    expect(v.ready).toBe(false)
+    expect(v.stalled).toBe(true)
+    expect(v.reason).toContain('GuiConfirmation')
+  })
+
   it('probeReadyNow ignores stale debug.log predating AgentLease.launchedAt after detached restart', async () => {
     const { claimAgentLease, clearAgentLease } = await import('../src/session/agentLease.js')
     const dir = mkMc({
