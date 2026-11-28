@@ -26,6 +26,12 @@
   "categories": [
     "Other"
   ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.mts",
+      "import": "./dist/index.mjs"
+    }
+  },
   "main": "./dist/extension.mjs",
   "icon": "assets/icon.png",
   "engines": {
@@ -356,11 +362,5 @@
     "@vscode/vsce": "^3.2.0",
     "typescript": "^6.0.3",
     "vitest": "^3.2.4"
-  },
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.mts",
-      "import": "./dist/index.mjs"
-    }
   }
 }
