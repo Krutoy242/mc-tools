@@ -3,29 +3,11 @@
  */
 
 import { copyFileSync, mkdirSync } from 'node:fs'
-import { parse } from 'node:path'
+import { tmpdir } from 'node:os'
+import { join, parse } from 'node:path'
 import fast_glob from 'fast-glob'
 
 import { naturalSort } from '../../dev/lib/utils.js'
-
-// const files = [
-//   ...globSync('resources/tconstruct/textures/items/*/*_contrast.png'),
-//   ...globSync('resources/conarm/textures/items/*/*_contrast.png'),
-//   // ...globSync('resources/conarm/textures/models/armor/*_contrast.png'),
-// ]
-
-// files.forEach((f) => {
-//   const fPath = f
-//     .replace(/\\|\//g, '$')
-//     .replace('_contrast', '_mithrillium')
-//   console.log(fPath)
-//   // copyFileSync(f, `E:/tmp/${fPath}`)
-// })
-
-// const newFiles = globSync('E:/tmp/*.png')
-//   .map(f => f.replace(/\$|\\/g, '/'))
-//   .reverse()
-//   .map(f => relative('E:/tmp', f))
 
 const newFiles = [
   'conarm/textures/items/boots/broken_core_$$.png',
@@ -155,7 +137,7 @@ const newFiles = [
   'conarm/textures/models/armor/broken_armor_core_$$.png',
 ]
 
-const actualFiles = fast_glob.sync('E:/tmp/images/*.png')
+const actualFiles = fast_glob.sync(join(tmpdir(), 'images', '*.png').replace(/\\/g, '/'))
   .sort(naturalSort)
 
 if (newFiles.length !== actualFiles.length) throw new Error('Cant find file list')

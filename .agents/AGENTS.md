@@ -24,6 +24,7 @@ Every package is usable both as a library (`src/index.ts`) and as a CLI
 | `@mctools/reducer` | npm | Toggle Minecraft mods + restart/monitor the game. Interactive Ink TUI **and** non-interactive CLI, including automated `binary` search driven by a user `conditions.{ts,mjs,js}` file. React never loads in CLI mode |
 | `@mctools/source` | npm | Locate a mod's source code — clone from CurseForge/GitHub metadata, or decompile the jar |
 | `@mctools/zsfind` | npm | Look up ZenScript classes, fields and method signatures in CraftTweaker `.dzs` dumps |
+| `@mctools/agent` | **never** | Companion Forge mod (`e2ee-agent`, `mod/`) + socket client & `mctools-agent` (`pnpm mc`) CLI for live Minecraft control, NBT, reset, gaze lock, and ZenUtils validation |
 | `@mctools/utils` | **never** | Shared utilities — bundled-only: `private`, inlined into consumers, never published |
 | `mc-tools-vscode` | VS Code Marketplace (`vsce`) | "MC Tools: Modpack Dev Assistant" — `private` on npm. Unscoped because `vsce` rejects scoped names |
 
@@ -38,25 +39,9 @@ mod set that reproduces a bug.
 
 ### Bird's Eye View
 
-Almost every tool starts from the same two inputs — the CurseForge instance
-manifest and the `mods/` folder — and differs only in what it derives from them:
-
-```
-minecraftinstance.json ──▶ curseforge (parse, diff, enrich via CF API, cache)
-                              ├─▶ modlist  ─▶ MODS.md (Handlebars + changelogs)
-                              ├─▶ manifest ─▶ manifest.json
-                              ├─▶ source   ─▶ cloned / decompiled mod source folder
-                              └─▶ reducer  ─▶ toggled .jar/.disabled + game restart
-logs/debug.log ───────────▶ errors ─▶ filtered error list / exit code
-scripts/*.zs ─────────────▶ format ─▶ eslint-plugin-zs ─▶ formatted .zs
-ct-dump/**/*.dzs ─────────▶ zsfind ─▶ class / field / method signatures
-```
-
-Four packages are leaves owning a vocabulary the rest reuse: `curseforge`
-(instance schema and all CurseForge HTTP access), `utils` (tiny shared helpers),
-`format` (the ZenScript↔TypeScript transform), and `zsfind` (fully standalone).
-`extension` is the only sink — it re-exposes `errors`, `modlist`, `manifest` and
-`curseforge` inside VS Code, and nothing depends on it.
+- Pack outputs flow from `minecraftinstance.json` and `mods/*.jar` through `curseforge` into `modlist`, `manifest`, `source`, and `reducer`.
+- Diagnostics and script checks consume `logs/debug.log` (`errors`), `scripts/*.zs` (`format` → `eslint-plugin-zs`), and `ct-dump/**/*.dzs` (`zsfind`).
+- Live automation talks to `e2ee-agent` over `127.0.0.1:6488` (`agent`), while `curseforge`, `utils`, `format`, and `zsfind` stay leaf vocabularies and `extension` serves VS Code.
 
 ### Code Map
 
@@ -270,6 +255,12 @@ lines for `tweakerconstruct.cfg`, with a rendered comparison table. Key types:
 **Invariant:** targets only the TweakerConstruct config; never touches the
 instance manifest or `mods/`.
 
+#### `packages/agent/`
+
+Java 8 Forge companion mod (`mod/`) plus Node socket client (`src/client.ts`, `src/cmd.ts`) and `citty` CLI (`src/cli.ts`, invoked via `pnpm mc`). Drives the live client over `127.0.0.1:6488` without ProbeZS/ZS bridges.
+
+**Invariant:** `private: true` and never published to npm; all Minecraft reflection inside `mod/` uses `ObfuscationReflectionHelper` / `stable_39` SRG names so `mod/build.sh` compiles with plain `javac` without Gradle.
+
 #### `packages/extension/`
 
 VS Code extension ("MC Tools: Modpack Dev Assistant") hosting three features:
@@ -371,5 +362,5 @@ change in a bundled dependency republishes every consumer that inlines it.
 Publishing goes through `pnpm publish` (never `npm publish`), because only pnpm
 rewrites `workspace:*` specifiers at pack time.
 
-**Invariant:** `utils` and `extension` are excluded from the release run by
+**Invariant:** `utils`, `agent`, and `extension` are excluded from the release run by
 name; every other package under `packages/` is published to npm.

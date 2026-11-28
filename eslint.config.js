@@ -15,8 +15,7 @@ const baseConfig = await defineMctoolsConfig({
     // exist in CI's clean checkout — ignore them here too so local lint matches.
     'packages/curseforge/*-cache.json',
     // Personal one-off utility: imports the parent modpack repo (../../dev/*)
-    // and hardcodes an E:/ path, so it cannot type-resolve in a standalone
-    // submodule checkout (CI). Not shippable package code.
+    // and cannot type-resolve in a standalone submodule checkout (CI).
     'scripts/tcon-textures.ts',
   ],
 })
