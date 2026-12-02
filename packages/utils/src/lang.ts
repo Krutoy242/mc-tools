@@ -4,6 +4,11 @@ import { globSync } from 'tinyglobby'
 
 const SECTION_SIGN_REGEX = /§./g
 const LANG_EXT_REGEX = /\.lang$/
+const LINE_BREAK_REGEX = /\r?\n/
+
+function assertLangEntry(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message)
+}
 
 export class Lang {
   static defaultLangCode = 'en_us'
@@ -23,14 +28,15 @@ export class Lang {
     if (this.langFileCache.has(langCode)) {
       return this.langFileCache.get(langCode)!
     }
-    const text = readFileSync(this.langPath(langCode), 'utf8')
+    const text = readFileSync(this.langPath(langCode), 'utf8').replace(/^\uFEFF/, '')
     const tuples: [string, string][] = text
-      .split('\n')
-      .filter(l => l && l.trim() && !l.trim().startsWith('#'))
-      .map(l => [
-        l.substring(0, l.indexOf('=')),
-        l.substring(l.indexOf('=') + 1),
-      ])
+      .split(LINE_BREAK_REGEX)
+      .filter(l => l.trim() && !l.trim().startsWith('#'))
+      .map((l) => {
+        const eqIndex = l.indexOf('=')
+        assertLangEntry(eqIndex > 0, `Malformed line without a key before "=" in ${this.langPath(langCode)}: ${JSON.stringify(l.substring(0, 120))}`)
+        return [l.substring(0, eqIndex), l.substring(eqIndex + 1)]
+      })
     const result = Object.fromEntries(tuples)
     this.langFileCache.set(langCode, result)
     return result
@@ -40,14 +46,18 @@ export class Lang {
     const f = this.getLangFile(langCode)
     if (!f) throw new Error(`Cant find lang code: ${langCode}`)
     const result = f[langEntry]
-    if (!result) return langEntry
+    if (result === undefined) return langEntry
     return result
   }
 
   public set(key: string, text: string | string[]) {
-    const escapePercent = (s: string) => s.replace(/%(?!%)/g, '%%')
+    // Escape every lone `%` so Java `String.format` does not treat it as a placeholder.
+    // Lookarounds are required: a `%` preceded by another `%` is already escaped.
+    const escapePercent = (s: string) => s.replace(/(?<!%)%(?!%)/g, '%%')
     const value = Array.isArray(text) ? text.join('\\n') : text
-    const escaped = escapePercent(value)
+    // `save()` writes one line per entry, so a real line break has to become `\n`
+    const unbroken = value.replace(/\r?\n/g, '\\n')
+    const escaped = escapePercent(unbroken)
     this.getCodes()
       .forEach(langCode =>
         this.getLangFile(langCode)[key] = escaped
@@ -72,11 +82,15 @@ export class Lang {
     return this.codesCache
   }
 
-  public filter(keepSet: Set<string>) {
+  /**
+   * Delete every entry the predicate (or set) does not keep.
+   */
+  public filter(keep: Set<string> | ((langKey: string) => boolean)) {
+    const keepFn = typeof keep === 'function' ? keep : (key: string) => keep.has(key)
     for (const langCode of this.getCodes()) {
       const lang = this.getLangFile(langCode)
       for (const key of Object.keys(lang)) {
-        if (!keepSet.has(key))
+        if (!keepFn(key))
           delete lang[key]
       }
     }
@@ -90,7 +104,7 @@ export class Lang {
       if (sortWeight) lines.sort(([a], [b]) => sortWeight(a) - sortWeight(b))
 
       writeFileSync(
-        `resources/${this.langOwner}/lang/${langCode}.lang`,
+        this.langPath(langCode),
         `#PARSE_ESCAPES\n${lines.map(([k, v]) => `${k}=${v}`).join('\n')}\n`
       )
     }

@@ -14,6 +14,28 @@ interface TextSource {
 
 const nonWordRegex = /\W+/g
 
+/** Folder with FTB Quests reward tables (`title` of a table can be a lang key). */
+const rewardTableFolder = 'config/ftbquests/normal/reward_tables'
+
+/**
+ * Keys owned by the FTB Quests mod UI itself (GUI labels, item names,
+ * command help, keybinds, creative tab) rather than by pack content. They are
+ * translated by hand in `resources/ftbquests/lang/` and must survive a cleanup
+ * run.
+ */
+const modUiKeyRegex = /^(?:(?:tile|item|itemGroup|sidebar_button|jei|commands|key)\.)?ftbquests(?:\.|$)/
+
+/**
+ * Sort weight of mod-UI keys - always after quest and reward-table entries.
+ * Every mod-UI key shares this weight, so the sort keeps the order translators
+ * grouped them in (by `ftbquests`, `tile.`, `commands.`, ... prefix) instead of
+ * shuffling 300 hand-written lines alphabetically.
+ */
+const modUiWeight = 2e9
+
+/** Sort weight of the first reward table; tables follow in uid order. */
+const rewardTableWeight = 1e9
+
 /**
  * Change every text entry in quest book to lang code
  * for easily translate to other languages
@@ -27,8 +49,12 @@ export function cleanupLangEntries() {
   const keepLang = (k: string, weight: number) => usedLangs.set(k, weight)
 
   const questDeps = new Map<QuestUid, number>()
+  const questsInProgress = new Set<QuestUid>()
   function getQuestDeph(quest: QuestUid): number {
     if (questDeps.has(quest)) return questDeps.get(quest) as number
+    // A cycle would recurse forever; treat the back edge as depth 0 instead.
+    if (questsInProgress.has(quest)) return 0
+    questsInProgress.add(quest)
     const v = quest.dependencies?.map((uid) => {
       for (const ch of chaps) {
         const found = ch.quests.find(q => q.uid === uid)
@@ -36,9 +62,29 @@ export function cleanupLangEntries() {
       }
       // Dependency exist but not quest file found. Probably chapter wasnt updated.
       return 0
-    }).reduce((a, b) => a + b) ?? 0
+    }).reduce((a, b) => a + b, 0) ?? 0
+    questsInProgress.delete(quest)
     questDeps.set(quest, v)
     return v
+  }
+
+  /**
+   * Keep the lang keys a text field already points at.
+   *
+   * A field like `["{q.a.one}", "{q.a.two}"]` is fully translated, and a mixed
+   * one still has translations worth keeping, so every element is registered
+   * instead of only the first.
+   */
+  function keepExistingLangKeys(obj: TextSource, sortWeight: number) {
+    for (const key of ['title', 'description', 'text'] as const) {
+      const text = obj[key]
+      if (text === undefined) continue
+      const elements = Array.isArray(text) ? text : [text]
+      elements.forEach((el, i) => {
+        if (isLangKeyInParenth(el))
+          keepLang(langKeyWithoutParenth(el), sortWeight + i * 0.0000001)
+      })
+    }
   }
 
   /**
@@ -48,9 +94,17 @@ export function cleanupLangEntries() {
   function langify(obj: TextSource, key: keyof TextSource, newLangKey: string, sortWeight: number) {
     const text = obj[key]
     if (text === undefined || !text.length) return false // Skip if no desc or already lang key
-    const oldKey = Array.isArray(text) ? text[0] : text
-    if (isLangKeyInParenth(oldKey)) {
-      keepLang(langKeyWithoutParenth(oldKey), sortWeight)
+    const elements = Array.isArray(text) ? text : [text]
+    const isPlain = elements.map(el => !isLangKeyInParenth(el))
+    if (!isPlain.some(Boolean)) {
+      keepExistingLangKeys(obj, sortWeight)
+      return false
+    }
+    if (isPlain.some(Boolean) && !isPlain.every(Boolean)) {
+      // Mixed `["{q.key}", "plain text"]`: translating it would overwrite the
+      // existing translation, so leave the quest alone and keep what it has.
+      console.warn(`${chalk.yellow('!')} ${key} mixes lang keys and plain text, skipped: ${JSON.stringify(elements).substring(0, 100)}`)
+      keepExistingLangKeys(obj, sortWeight)
       return false
     }
     keepLang(newLangKey, sortWeight)
@@ -93,6 +147,9 @@ export function cleanupLangEntries() {
       )
 
       if (!questName) {
+        // The quest has no name to build a key from, but the translations it
+        // already references must survive the cleanup.
+        keepExistingLangKeys(q, questWeight)
         console.warn(`Quest name identification error: ${JSON.stringify({
           title: q.title,
           icon : q.icon,
@@ -122,8 +179,29 @@ export function cleanupLangEntries() {
     })
   })
 
-  lang.filter(new Set(usedLangs.keys()))
-  lang.save(k => usedLangs.get(k) ?? 0)
+  // Reward tables are part of the quest book: their titles may be lang keys
+  // consumed outside of quest files, so keep them and sort after quests.
+  const rewardTableUids = globSync(['*.snbt'], { cwd: rewardTableFolder })
+    .filter(f => f !== 'index.snbt')
+    .map(f => f.replace(/\.snbt$/, ''))
+    .sort()
+
+  rewardTableUids.forEach((uid, tableIndex) => {
+    const table = getRewardFile(uid)
+    const weight = rewardTableWeight + tableIndex
+    const tableTitle = table?.title
+    if (tableTitle !== undefined && isLangKeyInParenth(tableTitle))
+      keepLang(langKeyWithoutParenth(tableTitle), weight)
+    // A single reward can carry its own title instead of showing the item name.
+    table?.rewards?.forEach((reward, rewardIndex) => {
+      const rewardTitle = reward.title
+      if (rewardTitle !== undefined && isLangKeyInParenth(rewardTitle))
+        keepLang(langKeyWithoutParenth(rewardTitle), weight + (rewardIndex + 1) * 0.00001)
+    })
+  })
+
+  lang.filter(k => usedLangs.has(k) || modUiKeyRegex.test(k))
+  lang.save(k => usedLangs.get(k) ?? (modUiKeyRegex.test(k) ? modUiWeight : 0))
 }
 
 /**

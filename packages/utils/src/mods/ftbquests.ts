@@ -35,6 +35,8 @@ export interface RewardItem {
   count? : Int
   icon?  : Item | string
   item   : Item | string
+  /** Shown in the reward table instead of the item name; may be a `{lang.key}`. */
+  title? : string
   weight?: Int
 }
 
