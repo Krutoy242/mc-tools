@@ -49,17 +49,22 @@ const MISSING_MODS_RE = /saved with mod .* appears to be missing|Unidentified ma
 const DISCONNECT_RE = /lost connection:|ServerStopping|Stopping server|Stopping singleplayer server|Unloading dimension 0\b|You have just opened GuiDisconnected/i
 const BOOT_START_RE = /Forge Mod Loader version .* loading|Preparing Cleanroom|Launching minecraft/i
 const LOADING_SCREENS = new Set(['GuiScreenWorking', 'GuiDownloadTerrain', 'GuiConnecting'])
-export const FATAL_SCREEN_RE = /(?:InitError|MemoryError|FatalError|ErrorScreen|CrashScreen|CustomModLoadingError|ModsMissing|MissingMods|WrongMinecraftVersion|DuplicateMods|SortingException)/i
-export const FATAL_BOOT_LOG_RE = /(?:There was a severe problem during mod loading|The state engine was in incorrect state|Errors? occurred during mod loading|MissingModsException:|MultipleModsErrored:|CustomModLoadingErrorDisplayException:|WrongMinecraftVersionException:|DuplicateModsFoundException:|ModSortingException:|A problem occurred running the Server launcher|An exception was thrown, the game will display an error screen|Fatal FML error)/i
+export const FATAL_SCREEN_RE = /(?:InitError|MemoryError|FatalError|ErrorScreen|CrashScreen|CustomModLoadingError|ModsMissing|MissingMods|WrongMinecraft|DupesFound|DuplicateMods|SortingProblem|SortingException)/i
+/**
+ * Forge/FML lines that end a boot. The exception names carry no mandatory colon:
+ * `Throwable.toString()` omits it when the message is null, which is normal for
+ * `MultipleModsErrored` and custom subclasses. A `/`-delimited JVM descriptor
+ * (`net/minecraftforge/.../MissingModsException`) is a classpath walk, not a
+ * throw, hence the lookbehind.
+ */
+export const FATAL_BOOT_LOG_RE = /(?:There was a severe problem during mod loading|The state engine was in incorrect state|Errors? occurred during mod loading|(?<![/\w])(?:MissingModsException|MultipleModsErrored|CustomModLoadingErrorDisplayException|WrongMinecraftVersionException|DuplicateModsFoundException|ModSortingException)(?=[:\s]|$)|A problem occurred running the Server launcher|An exception was thrown, the game will display an error screen|Fatal FML error)/im
 
 /**
- * Real FML failures name the thrown exception type followed by its message
- * (`MissingModsException: Mod a requires b`). Mixin/CleanMix transform traces
- * print the same class *names* while walking the classpath
- * (`Added class metadata for net/minecraftforge/fml/common/MissingModsException to
- * metadata cache`), so matching the bare name declared every full boot broken.
+ * Lines that merely *name* an FML failure class without being one: CleanMix
+ * metadata cache walks (any level) and TRACE/DEBUG transform logs. Genuine
+ * `[ERROR]`/`[FATAL]` lines from the same transformer are still inspected.
  */
-const FATAL_CLASS_MENTION_RE = /Added class metadata|to metadata cache|\[CleanMix\]|Mixins? (?:List|Config)/i
+const FATAL_CLASS_MENTION_RE = /Added class metadata|to metadata cache|\/(?:TRACE|DEBUG)\][^\n]*\[CleanMix\]|Mixins? (?:List|Config)/i
 
 /**
  * Does this log text contain a genuine "mod loading failed" line? Class names
@@ -549,28 +554,42 @@ export async function probeReadyNow(
   opts    : ProbeOptions = {}
 ): Promise<ReadyVerdict> {
   const pid = opts.pid !== undefined ? opts.pid : await launcher.getPid()
-  const preSt = !pid && !opts.isServer && signals.port
+  const lease = readAgentLease(mcDir)
+  const launchAt = lease?.launchedAt ?? 0
+  // The agent port is global, so ask it on behalf of a missing PID only while our
+  // own boot is in progress (a lease exists); otherwise another pack instance
+  // answering on 6488 would be reported as ours.
+  const preSt = !pid && !opts.isServer && signals.port && launchAt > 0
     ? await queryAgentState(signals.port, 1500, opts.shot ?? false)
     : null
   if (!pid && !preSt) return { ready: false, running: false, pid: null, reason: 'game is not running' }
 
-  const lease = readAgentLease(mcDir)
-  const launchAt = lease?.launchedAt ?? 0
   const dbgPath = dbgLogPath(mcDir)
   const dbgMtime = await dbgMtimeMs(dbgPath)
   const quiet = dbgMtime > 0 ? Math.max(0, Date.now() - dbgMtime) : 0
+
+  const crashAnchor = opts.since ?? (launchAt > 0 ? launchAt : (dbgMtime > 0 ? dbgMtime - 30_000 : Date.now() - 60_000))
+  const liveCrash = await findNewestCrashReport(mcDir, crashAnchor)
+  const crashDiag = liveCrash
+    ? { stalled: true, reason: 'crash report written while running', diagnostics: await deathReport(mcDir, crashAnchor) ?? undefined }
+    : null
 
   if (!opts.isServer && signals.port) {
     const st = preSt ?? await queryAgentState(signals.port, 1500, opts.shot ?? false)
     if (st) {
       const ev = evaluateAgentTelemetry(st, { menuOnly: opts.menuOnly, hasPattern: Boolean(signals.pattern) })
+      // A crash report is proof even while the socket still answers: an async or
+      // integrated-server crash leaves a live client on a non-fatal screen.
+      if (crashDiag && !ev.ready) {
+        return { ready: false, running: true, pid: pid ?? null, ...crashDiag, reason: crashDiag.reason, telemetry: st }
+      }
       return {
         ready  : ev.ready,
         running: true,
         pid    : pid ?? null,
         ...ev.stalled ? { stalled: true } : {},
         ...FATAL_SCREEN_RE.test(st.screen)
-          ? { diagnostics: await deathReport(mcDir, opts.since ?? launchAt) ?? undefined }
+          ? { diagnostics: await deathReport(mcDir, crashAnchor) ?? undefined }
           : {},
         reason   : ev.reason,
         telemetry: st,
@@ -585,16 +604,8 @@ export async function probeReadyNow(
   // two probes run first instead of answering "waiting" until the timeout.
   const freshLog = !(launchAt > 0 && dbgMtime < launchAt)
 
-  const crashAnchor = opts.since ?? (launchAt > 0 ? launchAt : (dbgMtime > 0 ? dbgMtime - 30_000 : Date.now() - 60_000))
-  const liveCrash = await findNewestCrashReport(mcDir, crashAnchor)
-  if (liveCrash) {
-    return {
-      ready      : false,
-      running    : true,
-      stalled    : true,
-      reason     : 'crash report written while running',
-      diagnostics: await deathReport(mcDir, crashAnchor) ?? undefined,
-    }
+  if (crashDiag) {
+    return { ready: false, running: true, pid: pid ?? null, ...crashDiag }
   }
 
   if (!freshLog) {
@@ -605,23 +616,28 @@ export async function probeReadyNow(
         return {
           ready      : false,
           running    : true,
+          pid        : pid ?? null,
           stalled    : true,
           reason     : `${act.reason} before the new boot wrote debug.log (${fmtDur(sinceLaunch)} since launch)`,
           diagnostics: act.detail,
         }
       }
     }
-    return { ready: false, running: true, reason: 'waiting for new boot log (debug.log predates current launch)' }
+    return { ready: false, running: true, pid: pid ?? null, reason: 'waiting for new boot log (debug.log predates current launch)' }
   }
 
   const tail = await tailText(dbgPath, 256 * 1024)
   const readyInLog = Boolean(signals.pattern && hasReadyAfterDisconnect(tail, signals.pattern))
-  if (!readyInLog && !FML_LOADED.test(tail)) {
+  // `FML_LOADED` precedes FMLServerAboutToStart/FMLServerStarting, so a server can
+  // still die after it — only its own ready line proves it survived startup.
+  const fatalCheckAllowed = !readyInLog && (!FML_LOADED.test(tail) || (opts.isServer && Boolean(signals.pattern)))
+  if (fatalCheckAllowed) {
     const fatalLog = await detectFatalBootLog(mcDir, opts.since ?? launchAt, tail, signals.pattern)
     if (fatalLog) {
       return {
         ready      : false,
         running    : true,
+        pid        : pid ?? null,
         stalled    : true,
         reason     : fatalLog.reason,
         diagnostics: fatalLog.diagnostics,
@@ -633,45 +649,46 @@ export async function probeReadyNow(
     if (MISSING_MODS_RE.test(wide)) {
       const ids = extractMissingIds(wide)
       const detail = ids.length ? `missing IDs: ${ids.slice(0, 8).join(', ')}` : 'the save needs mods this set lacks'
-      return { ready: false, running: true, stalled: true, reason: `stalled at the missing-registry-entries confirmation (blank window, log silent for ${fmtDur(quiet)}) — ${detail}` }
+      return { ready: false, running: true, pid: pid ?? null, stalled: true, reason: `stalled at the missing-registry-entries confirmation (blank window, log silent for ${fmtDur(quiet)}) — ${detail}` }
     }
     if (!opts.isServer && quiet >= STALL_MS) {
       const agentLog = await readRecentAgentLogState(mcDir, launchAt)
       if (agentLog?.screen === 'GuiConfirmation') {
-        return { ready: false, running: true, stalled: true, reason: `stalled at GuiConfirmation (log silent for ${fmtDur(quiet)})${agentLog.summary ? ` — ${agentLog.summary}` : ''}` }
+        return { ready: false, running: true, pid: pid ?? null, stalled: true, reason: `stalled at GuiConfirmation (log silent for ${fmtDur(quiet)})${agentLog.summary ? ` — ${agentLog.summary}` : ''}` }
       }
     }
   }
   if (opts.isServer && !signals.pattern && signals.port && await tcpOpen(signals.port)) {
-    return { ready: true, running: true, reason: `port ${signals.port} is accepting connections` }
+    return { ready: true, running: true, pid: pid ?? null, reason: `port ${signals.port} is accepting connections` }
   }
   if (readyInLog) {
     if (!opts.isServer && opts.menuOnly) {
-      return { ready: false, running: true, reason: 'in world (debug.log) — expected main menu (--menu)' }
+      return { ready: false, running: true, pid: pid ?? null, reason: 'in world (debug.log) — expected main menu (--menu)' }
     }
-    // When a client agent port is configured and actually bound, prefer waiting until the socket
-    // confirms world+player+2s settle (if e2ee-agent is disabled in --only mode, accept readyInLog).
-    if (!opts.isServer && signals.port && await tcpOpen(signals.port, '127.0.0.1', 300)) {
-      return { ready: false, running: true, reason: 'joined world in log — waiting for e2ee-agent world/player readiness' }
+    // Only *our* agent answering means there is more to wait for; a foreign
+    // listener on the port would otherwise defer readiness until the timeout.
+    if (!opts.isServer && signals.port && await queryAgentState(signals.port, 400, false)) {
+      return { ready: false, running: true, pid: pid ?? null, reason: 'joined world in log — waiting for e2ee-agent world/player readiness' }
     }
-    return { ready: true, running: true, reason: 'ready line present in debug.log' }
+    return { ready: true, running: true, pid: pid ?? null, reason: 'ready line present in debug.log' }
   }
   if (FML_LOADED.test(tail)) {
     if (opts.isServer) {
       if (signals.pattern) {
-        return { ready: false, running: true, reason: 'mods loaded (FML) — waiting for server ready line' }
+        return { ready: false, running: true, pid: pid ?? null, reason: 'mods loaded (FML) — waiting for server ready line' }
       }
-      return { ready: true, running: true, reason: 'mods loaded (FML), server ready' }
+      return { ready: true, running: true, pid: pid ?? null, reason: 'mods loaded (FML), server ready' }
     }
     if (opts.menuOnly) {
       if (quiet < DEFAULT_QUIET_MS) {
-        return { ready: false, running: true, reason: 'mods loaded (FML) — settling main menu' }
+        return { ready: false, running: true, pid: pid ?? null, reason: 'mods loaded (FML) — settling main menu' }
       }
-      return { ready: true, running: true, reason: 'mods loaded (FML), at main menu' }
+      return { ready: true, running: true, pid: pid ?? null, reason: 'mods loaded (FML), at main menu' }
     }
     return {
       ready  : false,
       running: true,
+      pid    : pid ?? null,
       reason : quiet < DEFAULT_QUIET_MS
         ? 'mods loaded (FML) — joining/loading world'
         : 'at main menu — world not loaded (pass --menu if you specifically want the main menu)',
@@ -679,7 +696,7 @@ export async function probeReadyNow(
   }
   // Alive but pre-FML. Say whether it is *moving*: a silent debug.log is the only
   // way to tell a wedged boot from a slow one, and both look "still loading".
-  if (quiet < STALL_MS) return { ready: false, running: true, reason: 'still loading (no FML-loaded line yet)' }
+  if (quiet < STALL_MS) return { ready: false, running: true, pid: pid ?? null, reason: 'still loading (no FML-loaded line yet)' }
   const last = lastLineOf(tail)
   const hint = stallHint(last)
   if (opts.activityProbe && !opts.isServer && pid) {
@@ -697,6 +714,7 @@ export async function probeReadyNow(
       return {
         ready  : false,
         running: true,
+        pid    : pid ?? null,
         reason : `still loading (${act.reason}), debug.log silent for ${fmtDur(quiet)} — last line: ${last}${hint ? ` — ${hint}` : ''}`,
       }
     }
@@ -704,6 +722,7 @@ export async function probeReadyNow(
   return {
     ready  : false,
     running: true,
+    pid    : pid ?? null,
     reason : `still loading, but debug.log has been silent for ${fmtDur(quiet)} — last line: ${last}${hint ? ` — ${hint}` : ''}`,
   }
 }
@@ -833,10 +852,17 @@ async function findNewestCrashReport(mcDir: string, afterTs: number): Promise<st
   }
 }
 
-function extractFatalBlock(text: string, maxLines = 12): string | null {
+function extractFatalBlock(text: string, maxLines = 12, opts: { preferBootPattern?: boolean } = {}): string | null {
   const lines = text.split('\n')
-  let at = lines.findLastIndex(l => /\/FATAL\]/.test(l))
-  if (at < 0) at = lines.findLastIndex(l => !FATAL_CLASS_MENTION_RE.test(l) && FATAL_BOOT_LOG_RE.test(l))
+  const bootIdx = (first: boolean) => first
+    ? lines.findIndex(l => !FATAL_CLASS_MENTION_RE.test(l) && FATAL_BOOT_LOG_RE.test(l))
+    : lines.findLastIndex(l => !FATAL_CLASS_MENTION_RE.test(l) && FATAL_BOOT_LOG_RE.test(l))
+  // The boot-failure sentence is the closest thing to the cause and it precedes the
+  // exception it names, so it wins over both an unrelated FATAL marker and the
+  // throwable line further down (which is appended by the block anyway).
+  let at = opts.preferBootPattern ? bootIdx(true) : -1
+  if (at < 0) at = lines.findLastIndex(l => /\/FATAL\]/.test(l))
+  if (at < 0) at = bootIdx(false)
   if (at < 0) return null
   const block = [lines[at].trim()]
   for (let i = at + 1; i < lines.length && block.length < maxLines; i++) {
@@ -859,7 +885,7 @@ async function detectFatalBootLog(
     dbgSlice = sliceCurrentAttempt(wide, pattern)
   }
   if (hasFatalBootLine(dbgSlice)) {
-    const block = extractFatalBlock(dbgSlice, 16)
+    const block = extractFatalBlock(dbgSlice, 16, { preferBootPattern: true })
     return { reason: 'fatal mod-loading error in debug.log', diagnostics: block ?? dbgSlice.match(FATAL_BOOT_LOG_RE)![0] }
   }
 
@@ -868,7 +894,7 @@ async function detectFatalBootLog(
   if (latestMtime > 0 && (launchAt <= 0 || latestMtime >= launchAt)) {
     const latestSlice = sliceCurrentAttempt(await tailText(latest, 512 * 1024), pattern)
     if (hasFatalBootLine(latestSlice)) {
-      const block = extractFatalBlock(latestSlice, 16)
+      const block = extractFatalBlock(latestSlice, 16, { preferBootPattern: true })
       return { reason: 'fatal mod-loading error in latest.log', diagnostics: block ?? latestSlice.match(FATAL_BOOT_LOG_RE)![0] }
     }
   }
@@ -1046,13 +1072,17 @@ export async function restartAndMonitor(
         const hits = newDebug.filter(l => MISSING_MODS_RE.test(l))
         missingLine = hits[hits.length - 1]
       }
-      if (!fmlAt && !fatalLogAt && hasFatalBootLine(text)) {
+      // FML_LOADED is emitted before FMLServerAboutToStart/FMLServerStarting, so a
+      // dedicated server can still die after it — keep watching until its own
+      // ready line (or an exit) proves otherwise.
+      const fatalStillPossible = !fmlAt || (opts.isServer && !worldJoinedSeen)
+      if (!fatalLogAt && fatalStillPossible && hasFatalBootLine(text)) {
         fatalLogAt = now
       }
       if (readyPattern && readyPattern.test(text)) {
         worldJoinedSeen = true
         if (opts.isServer || !opts.menuOnly) {
-          if (opts.isServer || !readyPort || !await tcpOpen(readyPort, '127.0.0.1', 300)) {
+          if (opts.isServer || !readyPort || !await queryAgentState(readyPort, 400, false)) {
             return { outcome: 'idle', reached: 'pattern', pid: await resolvePid() }
           }
         }
@@ -1060,7 +1090,7 @@ export async function restartAndMonitor(
       if (!fmlAt && FML_LOADED.test(text)) fmlAt = now
     }
     const newLatest = await readNewLines(latest, latestTail)
-    if (newLatest.length && !fmlAt && !fatalLogAt && hasFatalBootLine(newLatest.join('\n'))) {
+    if (newLatest.length && !fatalLogAt && (!fmlAt || (opts.isServer && !worldJoinedSeen)) && hasFatalBootLine(newLatest.join('\n'))) {
       fatalLogAt = now
     }
     const newCt = await readNewLines(ct, ctTail)
@@ -1089,7 +1119,7 @@ export async function restartAndMonitor(
 
     if (crashed) return { outcome: 'crash', pid: pid ?? undefined, crashSummary }
 
-    if (fatalLogAt && !fmlAt && now - fatalLogAt >= 2000) {
+    if (fatalLogAt && (!fmlAt || opts.isServer) && now - fatalLogAt >= 2000) {
       return {
         outcome     : 'stalled',
         pid         : await resolvePid(),

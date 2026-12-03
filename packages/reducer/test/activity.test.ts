@@ -117,6 +117,78 @@ describe('boot activity and wedge detection', () => {
     }
   })
 
+  it('does not wedge after one quiet 5s sample when attaching to an already-silent boot', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_000_000)
+      const monitor = createActivityMonitor('d:/unused', {
+        wedgeMs: 90_000,
+        jstack : async () => ({ kind: 'idle-stack', detail: 'WAITING' }),
+        sampler: async pid => ({
+          ts        : Date.now(),
+          pid,
+          cpu       : 10.0,
+          io        : 5000,
+          logBytes  : 1000,
+          tmpBytes  : 0,
+          title     : 'Static Title',
+          responding: true,
+        }),
+      })
+      // Attaching when debug.log has already been silent for ~95s proves nothing
+      // about the silence that follows: the clock starts at the first sample.
+      const first = await monitor(7, 95_000)
+      expect(first?.kind).toBe('active')
+      vi.setSystemTime(1_005_000)
+      const second = await monitor(7, 100_000)
+      expect(second?.kind).toBe('active')
+      // Only a *measured* 90s+ of idleness is a wedge.
+      vi.setSystemTime(1_093_000)
+      expect((await monitor(7, 188_000))?.kind).toBe('wedged')
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('drops a stack dump when the probe switches JVM (EntryPoint → RelaunchMainWrapper)', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(2_000_000)
+      let stackCalls = 0
+      const monitor = createActivityMonitor('d:/unused', {
+        wedgeMs: 90_000,
+        // First dump (EntryPoint) shows a halted FML handler; the next query finds
+        // nothing, so any retained dump would be the only thing saying "halted".
+        jstack : async () => ++stackCalls === 1 ? { kind: 'halted', detail: 'FMLClientHandler.haltGame' } : null,
+        sampler: async samplePid => ({
+          ts        : Date.now(),
+          pid       : samplePid,
+          cpu       : 10.0,
+          io        : 5000,
+          logBytes  : 1000,
+          tmpBytes  : 0,
+          title     : 'Static Title',
+          responding: true,
+        }),
+      })
+      await monitor(100, 50_000)
+      vi.setSystemTime(2_020_000)
+      const halted = await monitor(100, 95_000)
+      expect(halted?.kind).toBe('halted')
+
+      // Same quiet boot, but now the launcher reports the child JVM that does the
+      // loading: the previous process's stack must not be reused for it.
+      vi.setSystemTime(2_040_000)
+      const switched = await monitor(200, 95_000)
+      expect(stackCalls).toBe(2)
+      expect(switched?.kind).not.toBe('halted')
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('createActivityMonitor detects wedged around wedgeMs (~90s) instead of 45s+90s and treats title changes as active', async () => {
     vi.useFakeTimers()
     try {
@@ -163,8 +235,10 @@ describe('boot activity and wedge detection', () => {
         }),
       })
       await m2(2, 45_000)
-      vi.setSystemTime(1_097_000)
-      const vWedged = await m2(2, 92_000)
+      // Idle is measured from the first sample, never backdated from quietMs, so
+      // the wedge needs a real ~90s of observed silence between two samples.
+      vi.setSystemTime(1_145_000)
+      const vWedged = await m2(2, 140_000)
       expect(vWedged?.kind).toBe('wedged')
     }
     finally {

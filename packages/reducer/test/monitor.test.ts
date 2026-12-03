@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'pathe'
 import { describe, expect, it } from 'vitest'
-import { collectLogFreshness, extractMissingIds, hasFatalBootLine, hasReadyAfterDisconnect, lastFatal, probeReadyNow, queryAgentState, resolveWorldLaunchDescriptor, restartAndMonitor, scanLogErrors, sliceCurrentAttempt, stallHint, waitUntilReady } from '../src/launcher/index.js'
+import { collectLogFreshness, extractMissingIds, FATAL_SCREEN_RE, hasFatalBootLine, hasReadyAfterDisconnect, lastFatal, probeReadyNow, queryAgentState, resolveWorldLaunchDescriptor, restartAndMonitor, scanLogErrors, sliceCurrentAttempt, stallHint, waitUntilReady } from '../src/launcher/index.js'
 
 function mkMc(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), 'reducer-mon-'))
@@ -741,6 +741,57 @@ describe('stall reporting (a frozen boot must not read as progress)', () => {
     expect(hasFatalBootLine('[18:13:14] [Client thread/ERROR] [FML]: There was a severe problem during mod loading')).toBe(true)
   })
 
+  it('treats a colonless exception name as fatal but a slash-delimited descriptor as noise', () => {
+    // `Throwable.toString()` omits the colon when the message is null — this is the
+    // normal shape of MultipleModsErrored and custom FML subclasses.
+    expect(hasFatalBootLine('[Client thread/ERROR] [FML]: net.minecraftforge.fml.common.MultipleModsErrored')).toBe(true)
+    expect(hasFatalBootLine('[Client thread/ERROR] [FML]: net.minecraftforge.fml.common.MissingModsException')).toBe(true)
+    expect(hasFatalBootLine('MultipleModsErrored')).toBe(true)
+    // A CleanMix line that carries a real failure phrase is still a failure: the
+    // transformer's own ERROR output must not be filtered away with its traces.
+    expect(hasFatalBootLine('[Client thread/ERROR] [CleanMix]: There was a severe problem during mod loading')).toBe(true)
+    // A JVM descriptor printed by a classpath walk is not a throw.
+    expect(hasFatalBootLine('[Client thread/TRACE] [CleanMix]: Scanning net/minecraftforge/fml/common/MissingModsException')).toBe(false)
+  })
+
+  it('recognises the Forge 1.12.2 fatal GUI class names in FATAL_SCREEN_RE', () => {
+    for (const screen of ['GuiWrongMinecraft', 'GuiDupesFound', 'GuiSortingProblem', 'GuiModsMissing', 'GuiCustomModLoadingErrorScreen']) {
+      expect(FATAL_SCREEN_RE.test(screen)).toBe(true)
+    }
+    expect(FATAL_SCREEN_RE.test('GuiConfigErrors')).toBe(false)
+  })
+
+  it('keeps watching for fatal boot lines on a server after FML_LOADED', async () => {
+    // FML_LOADED is emitted before FMLServerAboutToStart, so a server can still die
+    // during startup; only its own ready line proves otherwise.
+    const dir = mkMc({
+      'logs/debug.log': '[Server thread/INFO] [FML]: Forge Mod Loader has successfully loaded 4 mods\n[Server thread/ERROR] [FML]: net.minecraftforge.fml.common.MultipleModsErrored\n',
+    })
+    const v = await probeReadyNow(dir, { pattern: /Done \(/ }, fakeLauncher(1), { isServer: true })
+    expect(v.stalled).toBe(true)
+    expect(v.reason).toContain('fatal mod-loading error')
+
+    // With the ready line present the boot survived; the earlier error must not veto it.
+    const ok = mkMc({
+      'logs/debug.log': '[Server thread/INFO] [FML]: Forge Mod Loader has successfully loaded 4 mods\n[Server thread/ERROR] [FML]: net.minecraftforge.fml.common.MultipleModsErrored\n[Server thread/INFO]: Done (12.3s)! For help, type "help"\n',
+    })
+    expect((await probeReadyNow(ok, { pattern: /Done \(/ }, fakeLauncher(1), { isServer: true })).ready).toBe(true)
+  })
+
+  it('prefers the boot-failure line over an unrelated earlier FATAL marker in diagnostics', async () => {
+    const dir = mkMc({
+      'logs/debug.log': [
+        '[18:00:01] [Client thread/FATAL] [SomeMod]: unrelated background fatal',
+        '[18:00:05] [Client thread/INFO] [FML]: Forge Mod Loader version 14.23.5.2860 loading',
+        '[18:00:09] [Client thread/ERROR] [FML]: There was a severe problem during mod loading',
+        'net.minecraftforge.fml.common.MultipleModsErrored',
+      ].join('\n'),
+    })
+    const v = await probeReadyNow(dir, {}, fakeLauncher(1))
+    expect(v.stalled).toBe(true)
+    expect(v.diagnostics).toContain('severe problem during mod loading')
+  })
+
   it('probeReadyNow and waitUntilReady fail fast on FATAL_BOOT_LOG_RE in latest.log or behind 3MB debug.log noise', async () => {
     const dirLatest = mkMc({
       'logs/debug.log' : '[00:00:01] [Client thread/INFO]: Starting\n',
@@ -914,7 +965,9 @@ describe('stall reporting (a frozen boot must not read as progress)', () => {
       name  : 'scripted',
       getPid: async () => {
         if (!launchedAt) return null
-        return Date.now() - launchedAt > 3_500 ? 200 : 100
+        // Health checks run every 3s, so the handoff must land before the first one
+        // for the assertion to be about code, not about scheduling.
+        return Date.now() - launchedAt > 1_000 ? 200 : 100
       },
       launch: async () => {
         launchedAt = Date.now()
@@ -922,9 +975,9 @@ describe('stall reporting (a frozen boot must not read as progress)', () => {
       kill: async () => {},
     }
     const r = await restartAndMonitor(dir, launcher, {
-      maxMs        : 12_000,
+      maxMs        : 25_000,
       activityProbe: async () => ({ kind: 'active', reason: 'busy' }),
-      onTick       : tick => tick.elapsed > 6_500 ? 'stop' : undefined,
+      onTick       : tick => tick.elapsed > 9_000 ? 'stop' : undefined,
     })
     expect(r.outcome).toBe('stopped')
     expect(r.pid).toBe(200)

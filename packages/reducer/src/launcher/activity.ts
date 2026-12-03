@@ -79,7 +79,9 @@ export function evaluateJstack(stackText: string): JstackResult {
   const mainMatch = stackText.match(/(?:^|\r?\n)("(?:Client thread|main)"[\s\S]*?)(?=\r?\n\r?\n"|$)/)
   const block = mainMatch ? mainMatch[1] : stackText
 
-  const haltedMatch = block.match(HALTED_STACK_RE) ?? stackText.match(HALTED_STACK_RE)
+  const haltedMatch = mainMatch
+    ? block.match(HALTED_STACK_RE)
+    : stackText.match(HALTED_STACK_RE)
   if (haltedMatch) {
     const snippet = block.split(/\r?\n/).slice(0, 6).join('\n').trim()
     return { kind: 'halted', detail: snippet || haltedMatch[0] }
@@ -293,19 +295,24 @@ export function createActivityMonitor(
     const curr = await sampler(pid, mcDir)
     if (!curr) return null
 
-    // Re-anchor across a long gap (a second silent boot phase, or a probe that
-    // was not polled): a delta computed across it says nothing about now, and
-    // keeping the old sample would let thousands of stale bytes look like work.
-    if (prev && now - prev.ts > Math.max(30_000, quietMs)) {
+    // Re-anchor only after a gap long enough to have lost continuity (2× the wedge
+    // window, at least 2 min). Shorter gaps keep the cumulative CPU/I/O/size deltas,
+    // which are conservative: work during the gap reads as activity, never as a wedge.
+    // The thread dump belongs to the abandoned phase too, so it is dropped with it.
+    if (prev && now - prev.ts > Math.max(120_000, wedgeMs * 2)) {
       prev = null
       lastActiveAt = 0
+      lastStack = null
+      lastStackAt = 0
     }
 
-    if (!prev) {
-      lastActiveAt = now - quietMs
-    }
-    else if (prev.pid !== curr.pid) {
+    // A fresh anchor means "silence starts being measured now": attaching to a
+    // boot whose log has already been quiet for a minute proves nothing about
+    // CPU/I/O *since*, so it must not be backdated into a wedge verdict.
+    if (!prev || prev.pid !== curr.pid) {
       lastActiveAt = now
+      lastStack = null
+      lastStackAt = 0
     }
 
     const titleChanged = prev && prev.title !== curr.title && Boolean(curr.title)
