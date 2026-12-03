@@ -24,19 +24,20 @@ Partially disable minecraft mods
 Partially disable minecraft mods
 
 AGENT LOOP (the common path)
-  reducer restart --detach                 reboot (change mods first if you like), return at once
-  reducer ready --wait                      block until the game is loaded & ready for commands
   reducer restart --only "Mod A"           block-reboot with only Mod A (+deps); reports LOAD + SCRIPTS
+  reducer restart --detach                 verify JVM startup then return (for parallel work during boot; pair with ready --wait)
+  reducer ready --wait                     block until the game is loaded & ready (auto-detects crashes/wedges)
 
 MORE
   reducer                                  open the interactive TUI (for humans)
   reducer restart --full                   reboot with every mod enabled
-  reducer restart --disable A --enable B   combined; refuses self-excluding requests
+  reducer restart --full --disable A B     enable all mods except A, B (+dependents)
+  reducer restart --disable A B --enable C combine multi-mod modes inline, or pass @mods.txt / @-
   reducer ready                            answer once: is it ready right now? (exit 0/1)
-  reducer status                           liveness + roster / diagnostics / weight
-  reducer find jei thaum 1234              resolve queries → ./mods/<jar> paths
-  reducer kill                             kill the running game
-  reducer place-window                     move the game window to the test corner
+  reducer status [--list] [--json]         liveness + roster / diagnostics / weight
+  reducer find [--json] jei thaum 1234     resolve queries → ./mods/<jar> paths
+  reducer kill                             kill the running game and sidecar watchdogs
+  reducer place-window                     move the game window to the test corner (non-focus-stealing)
   reducer ./conditions.ts                  automated binary search (see below)
   reducer --continue / --new               resume / discard an interrupted session
 
@@ -88,7 +89,7 @@ Use @mctools/reducer <command> --help for more information about a command.
 * [@mctools/format](https://github.com/Krutoy242/mc-tools/tree/master/packages/format) - Format .zs files by using ESLint for typescript
 * [@mctools/manifest](https://github.com/Krutoy242/mc-tools/tree/master/packages/manifest) - `manifest.json` generation tool
 * [@mctools/reducer](https://github.com/Krutoy242/mc-tools/tree/master/packages/reducer) - Partially disable minecraft mods
-* [@mctools/modlist](https://github.com/Krutoy242/mc-tools/tree/master/packages/modlist) - Generate .md file with all mods listed
 * [@mctools/source](https://github.com/Krutoy242/mc-tools/tree/master/packages/source) - Locate, clone or decompile Minecraft mod source code
 * [@mctools/tcon](https://github.com/Krutoy242/mc-tools/tree/master/packages/tcon) - Tweaks Tinker Constructs' materials with csv tables
 * [@mctools/zsfind](https://github.com/Krutoy242/mc-tools/tree/master/packages/zsfind) - Look up ZenScript class definitions, fields and method signatures from CraftTweaker dumps
+* [@mctools/modlist](https://github.com/Krutoy242/mc-tools/tree/master/packages/modlist) - Generate .md file with all mods listed

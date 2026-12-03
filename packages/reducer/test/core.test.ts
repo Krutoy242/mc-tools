@@ -138,6 +138,18 @@ describe('applyPlan (dry)', () => {
   })
 })
 
+describe('mod.addDependency hygiene', () => {
+  it('deduplicates repeated edges and ignores self-dependencies', () => {
+    const a = new ModClass('a-1.0.jar', undefined)
+    const b = new ModClass('b-1.0.jar', undefined)
+    a.addDependency([a, b, b])
+    a.addDependency(b)
+    expect(a.dependencies).toEqual([b])
+    expect([...b.dependents]).toEqual([a])
+    expect(a.getDepsLevel()).toBe(1)
+  })
+})
+
 describe('switchMany failures', () => {
   it('reports the real rename error instead of the generic cycle message', async () => {
     const prev = ModClass.modsPath

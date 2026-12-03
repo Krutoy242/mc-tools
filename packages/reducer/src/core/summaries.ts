@@ -19,10 +19,12 @@ export function summarizeRoster(mods: Mod[]): string {
 /** DIAGNOSTICS → two labelled lines describing each problem class. */
 export function summarizeDiagnostics(warnings: WarningEntry[]): string[] {
   const noAddon = warnings.filter(w => w.kind === 'noAddon').length
-  const missing = warnings.filter(w => w.kind === 'noDependencies' || w.kind === 'missingDependency').length
+  const missing = warnings.filter(w => w.kind === 'noDependencies' || w.kind === 'missingDependency')
+  const activeMissing = missing.filter(w => w.data?.parent?.enabled !== false).length
+  const disabledMissing = missing.length - activeMissing
   return [
     `Mods without CurseForge instance information (installed via 3rd-party sources): ${noAddon}`,
-    `Mods with unresolved (missing) dependencies: ${missing}`,
+    `Mods with unresolved (missing) dependencies: ${activeMissing}${disabledMissing ? ` (${disabledMissing} disabled)` : ''}`,
   ]
 }
 

@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer'
 import { stat } from 'node:fs/promises'
 import { resolve } from 'pathe'
 import yauzl from 'yauzl'
+import { purify } from './Mod.js'
 
 export interface JarMeta {
   /** File size in bytes. */
@@ -38,12 +39,13 @@ interface CacheKeyParts {
   mtimeMs : number
 }
 
-function cacheKey({ fileName, size, mtimeMs }: CacheKeyParts) {
-  return `jarMeta:${fileName}:${size}:${Math.floor(mtimeMs)}`
+/** Cache key for jar structural metadata, stable across .jar/.disabled toggles. */
+export function jarMetaCacheKey({ fileName, size, mtimeMs }: CacheKeyParts) {
+  return `jarMeta:${purify(fileName) ?? fileName}:${size}:${Math.floor(mtimeMs)}`
 }
 
 function mcmodInfoCacheKey({ fileName, size, mtimeMs }: CacheKeyParts) {
-  return `mcmodInfo:${fileName}:${size}:${Math.floor(mtimeMs)}`
+  return `mcmodInfo:${purify(fileName) ?? fileName}:${size}:${Math.floor(mtimeMs)}`
 }
 
 /**
@@ -87,7 +89,7 @@ export async function loadJarMeta(
 ): Promise<JarMeta> {
   const fullPath = resolve(modsPath, fileName)
   const st = await stat(fullPath)
-  const key = cacheKey({ fileName, size: st.size, mtimeMs: st.mtimeMs })
+  const key = jarMetaCacheKey({ fileName, size: st.size, mtimeMs: st.mtimeMs })
 
   if (cache) {
     const cached = await cache.getItem<JarMeta>(key)

@@ -10,6 +10,7 @@ import consola from 'consola'
 import { resolve } from 'pathe'
 
 import pkg from '../package.json' with { type: 'json' }
+import { expandQueryTokens, hoistSubcommand, preprocessRestartArgv } from './cliArgs.js'
 import { runBinary, runFind, runKill, runReady, runRestart, runStatus } from './core/commands.js'
 import { restorePatchCheckFlag, waitUntilBootReadFlag } from './core/patchCheck.js'
 import { placeGameWindow } from './launcher/place-window.js'
@@ -23,7 +24,7 @@ const { description, name, version } = pkg
 const SUBCOMMANDS = new Set(['restart', 'ready', 'kill', 'find', 'status', 'binary', 'place-window', 'restore-patch-check'])
 
 /** Flags that consume the following token as their value (for argv scanning). */
-const VALUE_FLAGS = new Set(['-m', '--cwd', '-t', '--trusted', '-i', '--ignored'])
+const VALUE_FLAGS = new Set(['-m', '--cwd', '-t', '--trusted', '-i', '--ignored', '-W', '--world', '-T', '--timeout', '--pid', '--mc-dir'])
 
 /** First non-flag token in `argv` and its index, or null. */
 function firstPositional(argv: string[]): { token: string, index: number } | null {
@@ -57,13 +58,17 @@ function cwdFromArgv(argv: string[]): string {
  * citty routes it correctly.
  */
 function preprocessArgv(argv: string[]): string[] {
-  const first = firstPositional(argv)
-  if (!first || SUBCOMMANDS.has(first.token)) return argv
+  const hoisted = hoistSubcommand(argv, SUBCOMMANDS)
+  const first = firstPositional(hoisted)
+  if (!first) return hoisted
+  if (SUBCOMMANDS.has(first.token)) {
+    return first.token === 'restart' ? preprocessRestartArgv(hoisted) : hoisted
+  }
   // Prepend (not splice-in-place) so every flag lands *after* the subcommand and
   // is parsed against the `binary` command — otherwise leading flags like `-y`
   // would be swallowed by the parent and never reach the subcommand.
-  if (asConfigFile(cwdFromArgv(argv), first.token)) return ['binary', ...argv]
-  return argv
+  if (asConfigFile(cwdFromArgv(hoisted), first.token)) return ['binary', ...hoisted]
+  return hoisted
 }
 
 /** Positional args parsed by citty/mri. */
@@ -77,6 +82,22 @@ function listArg(v: unknown): string[] {
   if (v == null) return []
   const arr = Array.isArray(v) ? v : [v]
   return arr.map(String).filter(s => s !== '' && s !== 'true' && s !== 'false')
+}
+
+/**
+ * Expand `@file` / `@-` mod lists, reporting an unreadable list as a one-line
+ * CLI error instead of a Node stack trace (a typo in `@mods.txt` is not a crash).
+ */
+function expandOrFail(tokens: string[], mcPath: string): string[] | null {
+  try {
+    return expandQueryTokens(tokens, { cwd: mcPath })
+  }
+  catch (e) {
+    const err = e as NodeJS.ErrnoException
+    if (err.code !== 'ENOENT') throw e
+    process.exitCode = fail(`cannot read mod list file: ${err.path ?? '(unknown path)'}`)
+    return null
+  }
 }
 
 const cwdArg = {
@@ -115,14 +136,13 @@ const restartCmd = defineCommand({
     ...cwdArg,
     ...dryArg,
     ...serverArg,
-    full     : { type: 'boolean', alias: 'F', description: 'Enable ALL mods before restarting' },
-    disable  : { type: 'string', alias: 'd', description: 'Disable these mods (+dependents); rest untouched' },
-    enable   : { type: 'string', alias: 'e', description: 'Enable these mods (+dependencies); rest untouched' },
+    full     : { type: 'boolean', alias: 'F', description: 'Enable ALL mods before restarting (combine with --disable to leave specific mods off)' },
+    disable  : { type: 'string', alias: 'd', description: 'Disable these mods (+dependents); supports multiple values and @file / @-' },
+    enable   : { type: 'string', alias: 'e', description: 'Enable these mods (+dependencies); supports multiple values and @file / @-' },
     only     : { type: 'string', alias: 'o', description: 'Enable only these (+deps); disable everything else' },
-    except   : { type: 'string', alias: 'x', description: 'Disable these (+dependents); enable everything else' },
     continue : { type: 'boolean', alias: 'c', description: 'Resume a mod change left interrupted by a killed run' },
     new      : { type: 'boolean', alias: 'n', description: 'Discard an interrupted session record and start fresh' },
-    detach   : { type: 'boolean', alias: 'D', description: 'Launch and return immediately; poll with `reducer ready`' },
+    detach   : { type: 'boolean', alias: 'D', description: 'Launch, verify JVM startup, and return; poll with `reducer ready`' },
     strict   : { type: 'boolean', alias: 's', description: 'Fail (exit 1) on post-load log ERROR/FATAL instead of warning' },
     reinstall: { type: 'boolean', description: '--server: re-run the loader installer (after a loader bump)' },
     force    : { type: 'boolean', alias: 'f', description: 'Take over even if another active agent owns this target' },
@@ -131,27 +151,38 @@ const restartCmd = defineCommand({
     menu     : { type: 'boolean', alias: 'M', description: 'Boot to main menu without joining a world; treat menu as ready' },
   },
   async run({ args }) {
+    if ((args as Record<string, unknown>).except !== undefined || (args as Record<string, unknown>).x !== undefined) {
+      process.exitCode = fail('--except (-x) was removed; use `--full --disable <mods>` instead')
+      return
+    }
+    const isEmptyFlagVal = (v: unknown) => v === '' || v === true || (Array.isArray(v) && v.some(x => x === '' || x === true))
+    for (const flag of ['disable', 'enable', 'only'] as const) {
+      if (isEmptyFlagVal(args[flag])) {
+        process.exitCode = fail(`--${flag} requires at least one mod query`)
+        return
+      }
+    }
     const mcPath = mcPathOf(args)
     const pos = positionals(args)
-    const disable = listArg(args.disable)
-    const enable = listArg(args.enable)
-    const only = listArg(args.only)
-    const except = listArg(args.except)
-    const lists: [string, string[]][] = [['disable', disable], ['enable', enable], ['only', only], ['except', except]]
+    const disable = expandOrFail(listArg(args.disable), mcPath)
+    const enable = expandOrFail(listArg(args.enable), mcPath)
+    const only = expandOrFail(listArg(args.only), mcPath)
+    if (!disable || !enable || !only) return
+    const lists: [string, string[]][] = [['disable', disable], ['enable', enable], ['only', only]]
     const present = lists.filter(([, v]) => v.length > 0)
 
-    // Fold trailing positionals into the single active mode (the documented
-    // `restart --disable A B C` space form).
-    if (!args.full && pos.length) {
+    if (pos.length) {
       if (present.length === 1) {
-        present[0][1].push(...pos)
+        const trailing = expandOrFail(pos, mcPath)
+        if (!trailing) return
+        present[0][1].push(...trailing)
       }
       else if (present.length === 0) {
-        process.exitCode = fail('positional mods need a mode flag: --disable/--enable/--only/--except')
+        process.exitCode = fail('positional mods need a mode flag: --disable/--enable/--only')
         return
       }
       else {
-        process.exitCode = fail('cannot attribute positional mods to multiple mode flags — pass values inline (e.g. --disable A --enable B)')
+        process.exitCode = fail('cannot attribute trailing positional mods across multiple mode flags')
         return
       }
     }
@@ -163,7 +194,6 @@ const restartCmd = defineCommand({
       disable,
       enable,
       only,
-      except,
       continue : Boolean(args.continue),
       new      : Boolean(args.new),
       detach   : Boolean(args.detach),
@@ -214,14 +244,16 @@ const killCmd = defineCommand({
 const placeWindowCmd = defineCommand({
   meta: { name: 'place-window', description: 'Move the game window to the top-right corner of the tallest monitor' },
   args: {
-    timeout: { type: 'string', description: 'Max time to wait for the window, ms (default 120000)' },
-    pid    : { type: 'string', description: 'Move the window of this PID only (default: largest javaw window)' },
+    'timeout': { type: 'string', description: 'Max time to wait for the window, ms (default 120000)' },
+    'pid'    : { type: 'string', description: 'Move the window of this PID only' },
+    'mc-dir' : { type: 'string', description: 'Game dir fallback used to match the window command line' },
   },
   async run({ args }) {
     const waitMs = Number(args.timeout) > 0 ? Number(args.timeout) : 120_000
     const pid = Number(args.pid) > 0 ? Number(args.pid) : undefined
+    const mcDir = typeof args['mc-dir'] === 'string' && args['mc-dir'] ? args['mc-dir'] : undefined
     try {
-      const p = await placeGameWindow({ waitMs, pid })
+      const p = await placeGameWindow({ waitMs, pid, mcDir })
       process.stdout.write(`placed ${p.x},${p.y} ${p.w}x${p.h} (screen ${p.screen.x},${p.screen.y} ${p.screen.w}x${p.screen.h})\n`)
     }
     catch (e) {
@@ -238,23 +270,38 @@ const findCmd = defineCommand({
     ...serverArg,
     dependencies: { type: 'boolean', alias: 'd', description: 'Also list each mod\'s dependency closure' },
     dependents  : { type: 'boolean', alias: 'u', description: 'Also list mods that depend on each match' },
+    list        : { type: 'boolean', alias: 'l', description: 'List all mods with enabled/disabled state' },
+    json        : { type: 'boolean', alias: 'j', description: 'Emit machine-readable JSON output' },
   },
   async run({ args }) {
+    const mcPath = mcPathOf(args)
+    const queries = expandOrFail(positionals(args), mcPath)
+    if (!queries) return
     process.exitCode = await runFind({
-      mcPath      : mcPathOf(args),
-      queries     : positionals(args),
+      mcPath,
+      queries,
       dependencies: Boolean(args.dependencies),
       dependents  : Boolean(args.dependents),
       server      : Boolean(args.server),
+      list        : Boolean(args.list),
+      json        : Boolean(args.json),
     })
   },
 })
 
 const statusCmd = defineCommand({
   meta: { name: 'status', description: 'Print the non-interactive dashboard (roster, diagnostics, weight)' },
-  args: { ...cwdArg, ...serverArg },
+  args: {
+    ...cwdArg,
+    ...serverArg,
+    list: { type: 'boolean', alias: 'l', description: 'Include per-mod enabled/disabled roster lines' },
+    json: { type: 'boolean', alias: 'j', description: 'Emit structured JSON status output' },
+  },
   async run({ args }) {
-    process.exitCode = await runStatus(mcPathOf(args), Boolean(args.server))
+    process.exitCode = await runStatus(mcPathOf(args), Boolean(args.server), {
+      list: Boolean(args.list),
+      json: Boolean(args.json),
+    })
   },
 })
 
@@ -315,19 +362,20 @@ const binaryCmd = defineCommand({
 const HELP_EXAMPLES = [
   '',
   'AGENT LOOP (the common path)',
-  '  reducer restart --detach                 reboot (change mods first if you like), return at once',
-  '  reducer ready --wait                      block until the game is loaded & ready for commands',
   '  reducer restart --only "Mod A"           block-reboot with only Mod A (+deps); reports LOAD + SCRIPTS',
+  '  reducer restart --detach                 verify JVM startup then return (for parallel work during boot; pair with `ready --wait`)',
+  '  reducer ready --wait                     block until the game is loaded & ready (auto-detects crashes/wedges)',
   '',
   'MORE',
   '  reducer                                  open the interactive TUI (for humans)',
   '  reducer restart --full                   reboot with every mod enabled',
-  '  reducer restart --disable A --enable B   combined; refuses self-excluding requests',
+  '  reducer restart --full --disable A B     enable all mods except A, B (+dependents)',
+  '  reducer restart --disable A B --enable C combine multi-mod modes inline, or pass @mods.txt / @-',
   '  reducer ready                            answer once: is it ready right now? (exit 0/1)',
-  '  reducer status                           liveness + roster / diagnostics / weight',
-  '  reducer find jei thaum 1234              resolve queries → ./mods/<jar> paths',
-  '  reducer kill                             kill the running game',
-  '  reducer place-window                     move the game window to the test corner',
+  '  reducer status [--list] [--json]         liveness + roster / diagnostics / weight',
+  '  reducer find [--json] jei thaum 1234     resolve queries → ./mods/<jar> paths',
+  '  reducer kill                             kill the running game and sidecar watchdogs',
+  '  reducer place-window                     move the game window to the test corner (non-focus-stealing)',
   '  reducer ./conditions.ts                  automated binary search (see below)',
   '  reducer --continue / --new               resume / discard an interrupted session',
   '',

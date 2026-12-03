@@ -1,3 +1,4 @@
+import type { ProcInfo } from './process.js'
 import type { Launcher, LaunchOptions } from './types.js'
 import { spawn } from 'node:child_process'
 import { constants as fsConstants } from 'node:fs'
@@ -281,6 +282,142 @@ export async function writeWorldDescriptor(mcDir: string, desc: WorldLaunchDescr
  * and finds the game `javaw` by command-line cwd match (plus its crash-assistant
  * watchdog).
  */
+/**
+ * Select all running JVM PIDs belonging to `inst`, ordered with child
+ * `RelaunchMainWrapper` PIDs first and parent `EntryPoint` PIDs after.
+ * Processes attributable to a different instance are skipped outright.
+ */
+export function selectInstancePids(
+  raw: ProcInfo[],
+  inst: { roots: string[], id: string, dir: string, mcDir: string }
+): number[] {
+  const candidates = raw.filter((p) => {
+    const lc = p.cmd.toLowerCase()
+    if (lc.includes('mctools.reducer.server') || lc.includes('crash_assistant') || lc.includes('crashassistant')) return false
+    return p.cmd.includes('EntryPoint') || p.cmd.includes('RelaunchMainWrapper')
+  })
+  const mcKey = pathKey(inst.mcDir)
+  const dirKey = pathKey(inst.dir)
+  const idKey = IS_WIN ? inst.id.toLowerCase() : inst.id
+
+  const owned: ProcInfo[] = []
+  const unattributed: ProcInfo[] = []
+  for (const proc of candidates) {
+    const owner = instanceIdInCmd(proc.cmd, inst.roots)
+    if (owner !== null) {
+      if (owner === idKey) owned.push(proc)
+      continue // belongs to another instance
+    }
+    const cmd = cmdKey(proc.cmd)
+    if (cmd.includes(dirKey) || cmd.includes(mcKey)) owned.push(proc)
+    else unattributed.push(proc)
+  }
+
+  // Inherit ownership along parent -> child (e.g. EntryPoint -> RelaunchMainWrapper).
+  const ownedSet = new Set(owned.map(p => p.pid))
+  let grew = true
+  while (grew) {
+    grew = false
+    for (let i = unattributed.length - 1; i >= 0; i--) {
+      const p = unattributed[i]
+      if (p.ppid !== undefined && ownedSet.has(p.ppid)) {
+        owned.push(p)
+        ownedSet.add(p.pid)
+        unattributed.splice(i, 1)
+        grew = true
+      }
+    }
+  }
+
+  if (!owned.length) {
+    if (unattributed.length === 1) return [unattributed[0].pid]
+    // Single parent+child unattributed relaunch pair.
+    if (unattributed.length === 2) {
+      const [a, b] = unattributed
+      if (b.ppid === a.pid) return [b.pid, a.pid]
+      if (a.ppid === b.pid) return [a.pid, b.pid]
+    }
+    return []
+  }
+
+  return owned
+    .sort((a, b) => Number(b.cmd.includes('RelaunchMainWrapper')) - Number(a.cmd.includes('RelaunchMainWrapper')))
+    .map(p => p.pid)
+}
+
+/** Order owned PIDs (RelaunchMainWrapper first) before the fallback gamePid so graceful close targets the game window. */
+export function orderKillPids(gamePid: number, owned: number[]): number[] {
+  return [...new Set([...owned, gamePid])]
+}
+
+/** Find helper/watchdog PIDs (CrashAssistant etc.) tied to `gamePids` by jar path OR ppid. */
+export function findRelatedHelperPids(allProcs: ProcInfo[], gamePids: number[]): number[] {
+  const gameSet = new Set(gamePids)
+  const helpers = new Set<number>()
+  for (const proc of allProcs) {
+    if (gameSet.has(proc.pid)) continue
+    if (proc.ppid !== undefined && gameSet.has(proc.ppid)) {
+      helpers.add(proc.pid)
+      continue
+    }
+    for (const pid of gamePids) {
+      if (new RegExp(`crash_assistant[\\\\/]${pid}_`, 'i').test(proc.cmd)) {
+        helpers.add(proc.pid)
+        break
+      }
+    }
+  }
+  return [...helpers]
+}
+
+/** Format the Windows `schtasks /tr` command string with safely quoted `instanceId`. */
+export function formatSchtasksLaunchCmd(instanceId: string): string {
+  const clean = instanceId.replace(/"/g, '')
+  return `cmd.exe /c "prismlauncher --launch \\"${clean}\\" --alive"`
+}
+
+/**
+ * Where the current launch attempt starts in `PrismLauncher-0.log`: the legacy
+ * MultiMC wording, the modern per-instance "profile in use" warning that is
+ * emitted immediately before a launch, or the JVM command line itself.
+ */
+const PRISM_LAUNCH_ANCHOR_RE = /Launching instance|is now in use|Debug: "-Duser\.language=/
+
+/** A log line *level* that can hide a real launch failure (both old and new formats). */
+const PRISM_ERROR_LEVEL_RE = /^\s*\d+(?:\.\d+)?\s+(?:[CF]\b|(?:Error|Critical|Fatal):)/
+
+/** Failure wording that rides on a lower level (e.g. Prism's own MessageBox text). */
+const PRISM_FAILURE_PHRASE_RE = /Could(?: not|n't) start java|Unable to start java|process crashed with exit code|exit code -?[1-9]|Instance is locked|unresolved dependencies|Authentication failed|Account[^\n]{0,200}?(?:error|fail\w*|expired|invalid)|(?:^|\W)(?:Invalid|No)\s+account\b/i
+
+/**
+ * Failures Prism retries on its own, or that never block a launch: news-feed and
+ * metadata downloads, Qt window geometry complaints, and jar-parse noise. A
+ * "Critical: launcher.task.net.download ... Failed ... feed.xml" line is routine.
+ */
+const PRISM_BENIGN_RE = /launcher\.task\.net|qt\.network|Failed to load news|setGeometry|Invalid type SINGLEFILE/i
+
+/**
+ * Extract launch-blocking lines from the *current* launch attempt of
+ * `PrismLauncher-0.log`. Everything before the last launch anchor belongs to an
+ * earlier run (including its `exit code`/`failed` lines), so it is dropped rather
+ * than reported as this launch's failure.
+ */
+export function diagnosePrismLogText(text: string): string | null {
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+  let start = 0
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (PRISM_LAUNCH_ANCHOR_RE.test(lines[i])) {
+      start = i
+      break
+    }
+  }
+  const bad = lines.slice(start)
+    .filter(l => !PRISM_BENIGN_RE.test(l))
+    .filter(l => PRISM_ERROR_LEVEL_RE.test(l) || PRISM_FAILURE_PHRASE_RE.test(l))
+  if (!bad.length) return null
+  return [...new Set(bad)].slice(-6).join('\n')
+}
+
 export class PrismLauncher implements Launcher {
   readonly name = 'prismlauncher'
   private instance?: ResolvedInstance
@@ -325,39 +462,16 @@ export class PrismLauncher implements Launcher {
     return summary ? `${inst.id} · ${summary}` : inst.id
   }
 
-  /**
-   * PID of *our* game. Processes attributable to another instance are skipped
-   * outright — the old "first javaw with EntryPoint" fallback happily returned
-   * someone else's game, so `kill` could shoot down an unrelated session. The
-   * lone-unattributable process is still accepted (non-Prism-standard command
-   * lines), but only when it is the only candidate.
-   */
   async getPid(): Promise<number | null> {
     const inst = await this.resolveInstance()
-    const raw = [
-      ...await listProcesses('javaw.exe'),
-      ...await listProcesses('java.exe'),
-    ]
-    const list = raw.filter((p) => {
-      const lc = p.cmd.toLowerCase()
-      if (lc.includes('mctools.reducer.server') || lc.includes('crash_assistant') || lc.includes('crashassistant')) return false
-      return p.cmd.includes('EntryPoint') || p.cmd.includes('RelaunchMainWrapper')
+    const raw = await listProcesses(['javaw.exe', 'java.exe'])
+    const pids = selectInstancePids(raw, {
+      roots: inst.roots,
+      id   : inst.id,
+      dir  : inst.dir,
+      mcDir: this.mcDir,
     })
-    const mcKey = pathKey(this.mcDir)
-    const dirKey = pathKey(inst.dir)
-    const idKey = IS_WIN ? inst.id.toLowerCase() : inst.id
-    const unattributed: number[] = []
-    for (const proc of list) {
-      const cmd = cmdKey(proc.cmd)
-      const owner = instanceIdInCmd(proc.cmd, inst.roots)
-      if (owner !== null) {
-        if (owner === idKey) return proc.pid
-        continue // definitely another instance — leave it alone
-      }
-      if (cmd.includes(dirKey) || cmd.includes(mcKey)) return proc.pid
-      unattributed.push(proc.pid)
-    }
-    return unattributed.length === 1 ? unattributed[0] : null
+    return pids[0] ?? null
   }
 
   async launch(opts: LaunchOptions = {}): Promise<void> {
@@ -373,7 +487,7 @@ export class PrismLauncher implements Launcher {
         '/tn',
         taskName,
         '/tr',
-        `cmd.exe /c "prismlauncher --launch ${instanceId} --alive"`,
+        formatSchtasksLaunchCmd(instanceId),
         '/sc',
         'once',
         '/st',
@@ -390,28 +504,61 @@ export class PrismLauncher implements Launcher {
   }
 
   async kill(gamePid: number): Promise<void> {
-    // The crash-assistant watchdog is a separate JVM whose classpath
-    // references the game PID; kill it too so we don't leak a JVM per restart.
-    const list = [
-      ...await listProcesses('javaw.exe'),
-      ...await listProcesses('java.exe'),
-    ]
-    const killed = new Set<number>([gamePid])
-    await killProcess(gamePid)
-    // CleanroomRelauncher runs a parent EntryPoint JVM alongside the RelaunchMainWrapper JVM.
-    for (let next = await this.getPid(); next && !killed.has(next); next = await this.getPid()) {
-      killed.add(next)
-      await killProcess(next)
+    const inst = await this.resolveInstance()
+    const list = await listProcesses(['javaw.exe', 'java.exe'])
+    const owned = selectInstancePids(list, {
+      roots: inst.roots,
+      id   : inst.id,
+      dir  : inst.dir,
+      mcDir: this.mcDir,
+    })
+    const pids = orderKillPids(gamePid, owned)
+    await killProcess(pids[0])
+    for (const p of pids) {
+      if (running(p)) await forceKillTree(p)
     }
-    const helpers = new Set<number>()
-    for (const pid of killed) {
-      const jarRef = new RegExp(`crash_assistant[\\\\/]${pid}_`, 'i')
-      for (const proc of list) {
-        if (!killed.has(proc.pid) && jarRef.test(proc.cmd)) helpers.add(proc.pid)
-      }
-    }
-    for (const helper of helpers) {
+    for (const helper of findRelatedHelperPids(list, pids)) {
       if (running(helper)) await forceKillTree(helper)
     }
+  }
+
+  async diagnoseLaunchFailure(sinceTs: number, opts: { final?: boolean } = {}): Promise<string | null> {
+    const parts: string[] = []
+    const inst = await this.resolveInstance().catch(() => null)
+    if (inst) {
+      // `.lock` is PrismLauncher's normal mid-launch state: it exists from the
+      // moment a launch starts until the instance is loaded, so it only says
+      // "failed" once a final (timed-out) check has given up on the JVM.
+      if (opts.final) {
+        const lockPath = join(inst.dir, '.lock')
+        const lockExists = await fs.stat(lockPath).then(() => true).catch(() => false)
+        if (lockExists) parts.push(`PrismLauncher instance lock present: ${lockPath}`)
+      }
+
+      const logPath = join(inst.dataDir, 'logs', 'PrismLauncher-0.log')
+      const st = await fs.stat(logPath).catch(() => null)
+      if (st && st.mtimeMs >= sinceTs - 10_000) {
+        const text = await fs.readFile(logPath, 'utf8').catch(() => '')
+        const slice = text.length > 128 * 1024 ? text.slice(-128 * 1024) : text
+        const logDiag = diagnosePrismLogText(slice)
+        if (logDiag) parts.push(`PrismLauncher-0.log:\n${logDiag}`)
+      }
+    }
+    if (IS_WIN) {
+      try {
+        const { stdout } = await execa('powershell', [
+          '-NoProfile',
+          '-Command',
+          `Get-Process prismlauncher -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle } | Select-Object -ExpandProperty MainWindowTitle`,
+        ], { timeout: 5000 })
+        for (const title of stdout.split(/\r?\n/).map(s => s.trim()).filter(Boolean)) {
+          if (/error|fail|locked|crash|expired|invalid/i.test(title)) {
+            parts.push(`PrismLauncher window: "${title}"`)
+          }
+        }
+      }
+      catch { /* best effort */ }
+    }
+    return parts.length ? parts.join('\n') : null
   }
 }

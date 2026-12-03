@@ -43,6 +43,7 @@ export class Mod {
   public isDisabled  : boolean
   public dependencies: Mod[] = []
   public dependents = new Set<Mod>()
+  public modids      : string[] = []
 
   public get disabled() { return this.isDisabled }
   public get enabled() { return !this.isDisabled }
@@ -52,8 +53,11 @@ export class Mod {
   }
 
   public addDependency(deps: Mod | Mod[]) {
-    this.dependencies.push(...[deps].flat())
-    this.dependencies.forEach(d => d.dependents.add(this))
+    for (const d of [deps].flat()) {
+      if (d === this || this.dependencies.includes(d)) continue
+      this.dependencies.push(d)
+      d.dependents.add(this)
+    }
   }
 
   public getDependentsCount(antiloop = new Set<Mod>()): number {

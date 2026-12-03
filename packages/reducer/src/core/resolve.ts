@@ -1,4 +1,4 @@
-import type { ResolvableAddon } from '@mctools/utils/mod-resolve'
+import type { MatchReason, ResolvableAddon } from '@mctools/utils/mod-resolve'
 import type { Mod } from '../Mod.js'
 import { matchAddons } from '@mctools/utils/mod-resolve'
 
@@ -11,16 +11,17 @@ function view(mod: Mod): ModView {
     addonID       : mod.addon?.addonID ?? -1,
     name          : mod.displayName,
     fileNameOnDisk: mod.fileName,
+    modids        : mod.modids,
     mod,
   }
 }
 
 export type ModResolution
-  = | { kind: 'ok',        query: string, mod: Mod }
+  = | { kind: 'ok',        query: string, mod: Mod, reason?: MatchReason }
     | { kind: 'notfound',  query: string }
     | { kind: 'ambiguous', query: string, candidates: Mod[] }
 
-/** Resolve a single free-form query (id / name / filename) to one Mod. */
+/** Resolve a single free-form query (id / name / modid / filename) to one Mod. */
 export function resolveMod(mods: Mod[], query: string): ModResolution {
   const matches = matchAddons(mods.map(view), query)
   if (matches.length === 0) return { kind: 'notfound', query }
@@ -29,7 +30,10 @@ export function resolveMod(mods: Mod[], query: string): ModResolution {
   if (tied.length > 1) {
     return { kind: 'ambiguous', query, candidates: tied.slice(0, 6).map(m => m.addon.mod) }
   }
-  return { kind: 'ok', query, mod: matches[0].addon.mod }
+  if (top < 500 && matches.length > 1) {
+    return { kind: 'ambiguous', query, candidates: matches.slice(0, 6).map(m => m.addon.mod) }
+  }
+  return { kind: 'ok', query, mod: matches[0].addon.mod, reason: matches[0].reason }
 }
 
 export interface ResolveManyResult {

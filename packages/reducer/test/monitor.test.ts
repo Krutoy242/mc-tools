@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'pathe'
 import { describe, expect, it } from 'vitest'
-import { collectLogFreshness, extractMissingIds, hasReadyAfterDisconnect, lastFatal, probeReadyNow, queryAgentState, resolveWorldLaunchDescriptor, restartAndMonitor, scanLogErrors, sliceCurrentAttempt, stallHint, waitUntilReady } from '../src/launcher/index.js'
+import { collectLogFreshness, extractMissingIds, hasFatalBootLine, hasReadyAfterDisconnect, lastFatal, probeReadyNow, queryAgentState, resolveWorldLaunchDescriptor, restartAndMonitor, scanLogErrors, sliceCurrentAttempt, stallHint, waitUntilReady } from '../src/launcher/index.js'
 
 function mkMc(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), 'reducer-mon-'))
@@ -669,4 +669,308 @@ describe('stall reporting (a frozen boot must not read as progress)', () => {
       Date.now = realNow
     }
   }, 20_000)
+
+  it('probeReadyNow treats GuiCustomModLoadingErrorScreen and GuiCrashScreen (even while autoJoin=joining) as stalled with diagnostics', async () => {
+    const dir = mkMc({
+      'logs/debug.log': '[00:01:00] [Client thread/FATAL] [FML]: Caught exception from TestMod (java.lang.RuntimeException: boom)\n\tat test.Mod.init(Mod.java:10)\n',
+    })
+    const { createServer } = await import('node:net')
+    let payload: Record<string, unknown> = {
+      ok          : true,
+      inWorld     : false,
+      fmlLoaded   : false,
+      screen      : 'GuiCustomModLoadingErrorScreen',
+      gameplay    : 'loading',
+      ticking     : false,
+      paused      : false,
+      minimized   : false,
+      focused     : true,
+      mouseGrabbed: false,
+      mouseMode   : 'free',
+    }
+    const server = createServer((socket) => {
+      socket.once('data', () => socket.end(`${JSON.stringify(payload)}\n`))
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    try {
+      const v1 = await probeReadyNow(dir, { port }, fakeLauncher(1))
+      expect(v1.ready).toBe(false)
+      expect(v1.stalled).toBe(true)
+      expect(v1.reason).toContain('GuiCustomModLoadingErrorScreen')
+      expect(v1.diagnostics).toContain('Caught exception from TestMod')
+
+      payload = {
+        ...payload,
+        fmlLoaded    : true,
+        screen       : 'GuiCrashScreen',
+        paused       : true,
+        autoJoin     : 'joining',
+        autoJoinWorld: 'TEST_E2EE_FLAT',
+      }
+      const v2 = await probeReadyNow(dir, { port }, fakeLauncher(1))
+      expect(v2.ready).toBe(false)
+      expect(v2.stalled).toBe(true)
+      expect(v2.reason).toContain('GuiCrashScreen')
+      expect(v2.diagnostics).toContain('Caught exception from TestMod')
+    }
+    finally {
+      server.close()
+    }
+  })
+
+  it('ignores CleanMix class-metadata traces that merely name FML failure classes', async () => {
+    // A healthy full boot logs these during mixin transform; none of them is a failure.
+    const noise = [
+      '[18:13:14] [Client thread/TRACE] [CleanMix]: Added class metadata for net/minecraftforge/fml/client/CustomModLoadingErrorDisplayException to metadata cache',
+      '[18:13:14] [Client thread/TRACE] [CleanMix]: Added class metadata for net/minecraftforge/fml/common/MultipleModsErrored to metadata cache',
+      '[18:13:14] [Client thread/TRACE] [CleanMix]: Added class metadata for net/minecraftforge/fml/common/toposort/ModSortingException to metadata cache',
+      '[18:13:14] [Client thread/TRACE] [CleanMix]: Added class metadata for net/minecraftforge/fml/common/MissingModsException to metadata cache',
+      '[18:13:14] [Client thread/TRACE] [CleanMix]: Added class metadata for net/minecraftforge/fml/common/WrongMinecraftVersionException to metadata cache',
+      '[18:13:14] [Client thread/TRACE] [CleanMix]: Added class metadata for net/minecraftforge/fml/common/DuplicateModsFoundException to metadata cache',
+      '[18:13:20] [Client thread/INFO] [FML]: Max texture size: 16384',
+    ].join('\n')
+    expect(hasFatalBootLine(noise)).toBe(false)
+
+    const dir = mkMc({ 'logs/debug.log': noise })
+    const v = await probeReadyNow(dir, { pattern: /joined the game/i }, fakeLauncher(1))
+    expect(v.stalled).toBeFalsy()
+
+    // The thrown form (class name + `: message`) is still fatal.
+    expect(hasFatalBootLine('net.minecraftforge.fml.common.MissingModsException: Missing mods: foo')).toBe(true)
+    expect(hasFatalBootLine('[18:13:14] [Client thread/ERROR] [FML]: There was a severe problem during mod loading')).toBe(true)
+  })
+
+  it('probeReadyNow and waitUntilReady fail fast on FATAL_BOOT_LOG_RE in latest.log or behind 3MB debug.log noise', async () => {
+    const dirLatest = mkMc({
+      'logs/debug.log' : '[00:00:01] [Client thread/INFO]: Starting\n',
+      'logs/latest.log': '[00:00:02] [Client thread/ERROR] [FML]: There was a severe problem during mod loading that has caused the game to fail\nnet.minecraftforge.fml.common.LoaderExceptionModCrash: Caught exception from BadMod\n',
+    })
+    const stale = new Date(Date.now() - 5000)
+    utimesSync(join(dirLatest, 'logs', 'debug.log'), stale, stale)
+    const vLatest = await probeReadyNow(dirLatest, {}, fakeLauncher(1))
+    expect(vLatest.stalled).toBe(true)
+    expect(vLatest.diagnostics).toContain('LoaderExceptionModCrash')
+
+    const padding = `${'x'.repeat(200)}\n`.repeat(16_000) // ~3.2 MB after the fatal block
+    const dirBig = mkMc({
+      'logs/debug.log': `[00:00:01] [Client thread/INFO] [FML]: Forge Mod Loader version 14.23.5.2860 loading\n[00:00:02] [Client thread/FATAL] [FML]: MultipleModsErrored: missing dependency foo\n${padding}`,
+    })
+    utimesSync(join(dirBig, 'logs', 'debug.log'), stale, stale)
+    const vBig = await probeReadyNow(dirBig, {}, fakeLauncher(1))
+    expect(vBig.stalled).toBe(true)
+    expect(vBig.diagnostics).toContain('MultipleModsErrored')
+
+    const wv = await waitUntilReady(dirBig, {}, fakeLauncher(1), { timeoutMs: 30_000, pollMs: 20 })
+    expect(wv.outcome).toBe('stalled')
+  })
+
+  it('probeReadyNow catches fresh crash report while JVM is alive and ignores pre-launch reports', async () => {
+    const dir = mkMc({
+      'logs/debug.log'                      : '[00:00:01] [Client thread/INFO]: loading\n',
+      'crash-reports/crash-old-client.txt'  : '// Old\nDescription: Old crash\njava.lang.RuntimeException: old\n',
+      'crash-reports/crash-fresh-client.txt': '// Fresh\nDescription: Fresh crash\njava.lang.IllegalStateException: boom\n',
+    })
+    const oldTs = Date.now() - 120_000
+    utimesSync(join(dir, 'crash-reports', 'crash-old-client.txt'), new Date(oldTs), new Date(oldTs))
+    const launchTs = Date.now() - 10_000
+    utimesSync(join(dir, 'logs', 'debug.log'), new Date(launchTs + 1000), new Date(launchTs + 1000))
+    utimesSync(join(dir, 'crash-reports', 'crash-fresh-client.txt'), new Date(launchTs + 2000), new Date(launchTs + 2000))
+
+    const { claimAgentLease, clearAgentLease } = await import('../src/session/agentLease.js')
+    claimAgentLease({ gameDir: dir, isServer: false, command: 'restart', gamePid: 1, launchedAt: launchTs })
+    try {
+      const v = await probeReadyNow(dir, {}, fakeLauncher(1))
+      expect(v.stalled).toBe(true)
+      expect(v.diagnostics).toContain('IllegalStateException: boom')
+      expect(v.diagnostics).not.toContain('old')
+    }
+    finally {
+      clearAgentLease(dir)
+    }
+
+    const dirOnlyOld = mkMc({
+      'logs/debug.log'                    : '[00:00:01] [Client thread/INFO]: loading\n',
+      'crash-reports/crash-old-client.txt': '// Old\nDescription: Old crash\njava.lang.RuntimeException: old\n',
+    })
+    utimesSync(join(dirOnlyOld, 'crash-reports', 'crash-old-client.txt'), new Date(oldTs), new Date(oldTs))
+    claimAgentLease({ gameDir: dirOnlyOld, isServer: false, command: 'restart', gamePid: 1, launchedAt: launchTs })
+    try {
+      const vOld = await probeReadyNow(dirOnlyOld, {}, fakeLauncher(1))
+      expect(vOld.stalled).toBeUndefined()
+    }
+    finally {
+      clearAgentLease(dirOnlyOld)
+    }
+  })
+
+  it('waitUntilReady fast-fails when activity probe confirms wedged and keeps waiting when active', async () => {
+    const dir = mkMc({ 'logs/debug.log': '[00:00:01] [Worker-Main-3/DEBUG]: shutdown\n' })
+    const old = new Date(Date.now() - 100_000)
+    utimesSync(join(dir, 'logs', 'debug.log'), old, old)
+
+    let activeCalls = 0
+    const activeProbe = async () => {
+      activeCalls++
+      if (activeCalls >= 3) {
+        const dbg = join(dir, 'logs', 'debug.log')
+        writeFileSync(dbg, '[00:02:00] [Client thread/INFO] [FML]: Forge Mod Loader has successfully loaded 4 mods\n')
+        const settled = new Date(Date.now() - 10_000)
+        utimesSync(dbg, settled, settled)
+      }
+      return { kind: 'active' as const, reason: 'TextureMap stitching (+3.1s CPU)' }
+    }
+    const ok = await waitUntilReady(dir, {}, fakeLauncher(1), {
+      timeoutMs    : 5_000,
+      pollMs       : 20,
+      menuOnly     : true,
+      activityProbe: activeProbe,
+    })
+    expect(ok.outcome).toBe('ready')
+
+    const dirWedged = mkMc({ 'logs/debug.log': '[00:00:01] [Worker-Main-3/DEBUG]: shutdown\n' })
+    utimesSync(join(dirWedged, 'logs', 'debug.log'), old, old)
+    const wedged = await waitUntilReady(dirWedged, {}, fakeLauncher(1), {
+      timeoutMs    : 30_000,
+      pollMs       : 20,
+      activityProbe: async () => ({ kind: 'wedged' as const, reason: 'wedged: 0% CPU, 0 B/s I/O', detail: 'Client thread WAITING' }),
+    })
+    expect(wedged.outcome).toBe('stalled')
+    expect(wedged.reason).toContain('wedged')
+  })
+
+  it('restartAndMonitor populates crashSummary on Layer 2 GuiCustomModLoadingErrorScreen and catches FATAL_BOOT_LOG_RE in latest.log', async () => {
+    const dir = mkMc({
+      'logs/debug.log' : '[00:00:01] [Client thread/FATAL] [FML]: Caught exception from BadMod\n\tat bad.Mod.init(Mod.java:1)\n',
+      'logs/latest.log': '',
+    })
+    const { createServer } = await import('node:net')
+    const srv = createServer((socket) => {
+      socket.once('data', () => socket.end(`${JSON.stringify({
+        ok          : true,
+        inWorld     : false,
+        fmlLoaded   : false,
+        screen      : 'GuiCustomModLoadingErrorScreen',
+        gameplay    : 'error',
+        ticking     : false,
+        paused      : false,
+        minimized   : false,
+        focused     : true,
+        mouseGrabbed: false,
+        mouseMode   : 'free',
+      })}\n`))
+    })
+    await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve))
+    const port = (srv.address() as { port: number }).port
+    try {
+      const r2 = await restartAndMonitor(dir, fakeLauncher(1), { readyPort: port, maxMs: 15_000 })
+      expect(r2.outcome).toBe('stalled')
+      expect(r2.crashSummary).toContain('Caught exception from BadMod')
+    }
+    finally {
+      srv.close()
+    }
+
+    const dirLatest = mkMc({
+      'logs/debug.log' : '[00:00:01] [Client thread/INFO]: booting\n',
+      'logs/latest.log': '',
+    })
+    const rLatest = await restartAndMonitor(dirLatest, {
+      name  : 'fake',
+      getPid: async () => 1,
+      launch: async () => {
+        writeFileSync(join(dirLatest, 'logs', 'latest.log'), '[00:00:02] [Client thread/ERROR] [FML]: There was a severe problem during mod loading\nMissingModsException: need foo\n')
+      },
+      kill: async () => {},
+    }, { maxMs: 15_000 })
+    expect(rLatest.outcome).toBe('stalled')
+    expect(rLatest.crashSummary).toContain('MissingModsException')
+  }, 15_000)
+
+  it('waitUntilReady and restartAndMonitor surface diagnoseLaunchFailure when no JVM spawns', async () => {
+    const dir = mkMc({ 'logs/debug.log': '' })
+    const failingLauncher: Launcher = {
+      name                 : 'fake-prism',
+      getPid               : async () => null,
+      launch               : async () => {},
+      kill                 : async () => {},
+      diagnoseLaunchFailure: async () => 'PrismLauncher window: "Network error - Prism Launcher"',
+    }
+    const wv = await waitUntilReady(dir, {}, failingLauncher, { timeoutMs: 2_000, pollMs: 10, launchMs: 0, strikes: 1 })
+    expect(wv.outcome).toBe('dead')
+    expect(wv.diagnostics).toContain('Network error - Prism Launcher')
+
+    const rm = await restartAndMonitor(dir, failingLauncher, { launchMs: 100, maxMs: 5_000 })
+    expect(rm.outcome).toBe('exit')
+    expect(rm.crashSummary).toContain('Network error - Prism Launcher')
+  }, 10_000)
+
+  it('restartAndMonitor follows the RelaunchMainWrapper PID instead of keeping the idle EntryPoint one', async () => {
+    const dir = mkMc({ 'logs/debug.log': '' })
+    // Cleanroom: `EntryPoint` (100) spawns first and idles; the child that does the
+    // loading (`RelaunchMainWrapper`, 200) appears a few seconds later.
+    let launchedAt = 0
+    const launcher: Launcher = {
+      name  : 'scripted',
+      getPid: async () => {
+        if (!launchedAt) return null
+        return Date.now() - launchedAt > 3_500 ? 200 : 100
+      },
+      launch: async () => {
+        launchedAt = Date.now()
+      },
+      kill: async () => {},
+    }
+    const r = await restartAndMonitor(dir, launcher, {
+      maxMs        : 12_000,
+      activityProbe: async () => ({ kind: 'active', reason: 'busy' }),
+      onTick       : tick => tick.elapsed > 6_500 ? 'stop' : undefined,
+    })
+    expect(r.outcome).toBe('stopped')
+    expect(r.pid).toBe(200)
+  }, 25_000)
+
+  it('probeReadyNow still fails fast before the new debug.log exists (crash report, wedged JVM)', async () => {
+    const { claimAgentLease, clearAgentLease } = await import('../src/session/agentLease.js')
+    const dir = mkMc({
+      'logs/debug.log'     : 'previous boot\n',
+      'crash-reports/c.txt': 'java.lang.RuntimeException: boom\n',
+    })
+    const oldLog = new Date(Date.now() - 120_000)
+    utimesSync(join(dir, 'logs/debug.log'), oldLog, oldLog)
+    const crashAt = new Date(Date.now() - 30_000)
+    utimesSync(join(dir, 'crash-reports/c.txt'), crashAt, crashAt)
+    claimAgentLease({ gameDir: dir, isServer: false, command: 'restart --detach', gamePid: null, launchedAt: Date.now() - 60_000 })
+    try {
+      const crash = await probeReadyNow(dir, { pattern: /joined the game/i }, fakeLauncher(1))
+      expect(crash.stalled).toBe(true)
+      expect(crash.reason).toContain('crash report written while running')
+    }
+    finally {
+      clearAgentLease(dir)
+    }
+
+    const dir2 = mkMc({ 'logs/debug.log': 'previous boot\n' })
+    const oldLog2 = new Date(Date.now() - 120_000)
+    utimesSync(join(dir2, 'logs/debug.log'), oldLog2, oldLog2)
+    claimAgentLease({ gameDir: dir2, isServer: false, command: 'restart --detach', gamePid: null, launchedAt: Date.now() - 60_000 })
+    try {
+      const waiting = await probeReadyNow(dir2, { pattern: /joined the game/i }, fakeLauncher(1))
+      expect(waiting.reason).toContain('predates current launch')
+
+      let probed: number | null = null
+      const wedged = await probeReadyNow(dir2, { pattern: /joined the game/i }, fakeLauncher(77), {
+        activityProbe: async (pid) => {
+          probed = pid
+          return { kind: 'wedged', reason: 'wedged (0% CPU, 0 B/s I/O)' }
+        },
+      })
+      expect(probed).toBe(77)
+      expect(wedged.stalled).toBe(true)
+      expect(wedged.reason).toContain('before the new boot wrote debug.log')
+    }
+    finally {
+      clearAgentLease(dir2)
+    }
+  }, 15_000)
 })

@@ -245,7 +245,7 @@ export function FixDeps({ mcPath, mods, warnings, cache, onDone }: FixDepsProps)
         {!apiKey
           ? <Text color={t.warning}>
               {'    '}
-            ⚠ set CURSEFORGE_API_KEY for CF lookups
+            ⚠ set CF_API_KEY for CF lookups
             </Text>
           : null}
       </Box>

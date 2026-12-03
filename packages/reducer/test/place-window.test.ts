@@ -35,4 +35,14 @@ describe('place-window geometry', () => {
     expect(pickWindow(wins, undefined)).toEqual(wins[0])
     expect(pickWindow(wins, 999)).toBeNull()
   })
+
+  it('passes SWP_NOACTIVATE, ignores crash_assistant windows, and matches mcDir fallback', async () => {
+    const mod = await import('../src/launcher/place-window.ts')
+    expect((mod.SET_WINDOW_POS_FLAGS & 0x0010) !== 0).toBe(true)
+    const wins = [
+      { hwnd: 10, pid: 100, ppid: 0, cmd: 'javaw.exe crash_assistant/100_ca.jar', x: 0, y: 0, w: 1200, h: 900 },
+      { hwnd: 20, pid: 200, ppid: 0, cmd: 'javaw.exe --gameDir D:/mc/E2E-E', x: 0, y: 0, w: 800, h: 600 },
+    ]
+    expect(mod.pickWindow(wins, undefined, 'D:\\mc\\E2E-E')).toEqual(wins[1])
+  })
 })

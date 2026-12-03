@@ -3,7 +3,7 @@ import type { ClientTelemetry, LaunchOptions } from '../launcher/index.js'
 import type { Mod } from '../Mod.js'
 import type { ActionKind, ActionPlan } from './modActions.js'
 import type { Target } from './target.js'
-import { openSync } from 'node:fs'
+import { mkdirSync, openSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import process from 'node:process'
 import consola from 'consola'
@@ -58,15 +58,18 @@ const PLACE_WINDOW_MS = 180_000
  * detached so the fast return stays fast (spawn errors go to the place log,
  * not to a lost console).
  */
+const SYNC_FIRST_TIP = 'tip: prefer blocking `reducer restart` unless you have parallel work during boot — polling wastes tokens.'
+
 function placeLogPath(): string {
   return join(tmpdir(), 'mctools-place-window.log')
 }
-function kickPlaceWindow(detached: boolean, pid?: number): void {
+function kickPlaceWindow(detached: boolean, pid?: number, mcDir?: string): void {
   if (process.platform !== 'win32') return
   if (detached) {
     import('node:child_process').then(({ spawn }) => {
       const argv = [process.argv[1], 'place-window']
       if (pid) argv.push('--pid', String(pid))
+      if (mcDir) argv.push('--mc-dir', mcDir)
       const log = openSync(placeLogPath(), 'a')
       const child = spawn(process.execPath, argv, {
         detached: true,
@@ -77,7 +80,7 @@ function kickPlaceWindow(detached: boolean, pid?: number): void {
     }).catch(() => {})
     return
   }
-  void placeGameWindow({ waitMs: PLACE_WINDOW_MS, pid })
+  void placeGameWindow({ waitMs: PLACE_WINDOW_MS, pid, mcDir })
     .then(p => consola.success(`window placed at ${p.x},${p.y} (${p.w}x${p.h})`))
     .catch(e => consola.warn(`window not placed: ${(e as Error).message}`))
 }
@@ -205,8 +208,25 @@ function reportResolveFailures(failures: ReturnType<typeof resolveMods>['failure
 
 function logPlan(plan: ActionPlan, dry: boolean): void {
   const tag = dry ? ' (assumed)' : ''
-  for (const m of plan.toDisable) consola.log(`  disabled${tag}: ${m.displayName} ◂${m.fileNameNoExt}▸`)
-  for (const m of plan.toEnable) consola.log(`  enabled${tag}:  ${m.displayName} ◂${m.fileNameNoExt}▸`)
+  for (const m of plan.toDisable) {
+    const why = plan.whyDisable?.get(m)
+    const note = why?.length ? ` (${why.join(', ')})` : ''
+    consola.log(`  disabled${tag}: ${m.displayName} ◂${m.fileNameNoExt}▸${note}`)
+  }
+  for (const m of plan.toEnable) {
+    const why = plan.whyEnable?.get(m)
+    const note = why?.length ? ` (${why.join(', ')})` : ''
+    consola.log(`  enabled${tag}:  ${m.displayName} ◂${m.fileNameNoExt}▸${note}`)
+  }
+}
+
+function writeEnabledRosterFile(gameDir: string, mods: Mod[]): void {
+  try {
+    mkdirSync(join(gameDir, 'logs'), { recursive: true })
+    const lines = mods.filter(m => m.enabled).map(m => m.fileName)
+    writeFileSync(join(gameDir, 'logs', 'reducer-enabled.txt'), lines.length ? `${lines.join('\n')}\n` : '', 'utf8')
+  }
+  catch { /* best effort */ }
 }
 
 function printRoster(mods: Mod[]): void {
@@ -291,12 +311,18 @@ export async function runAction(input: ActionInput): Promise<number> {
     plan    : { toEnable: plan.toEnable.map(m => m.fileNameNoExt), toDisable: plan.toDisable.map(m => m.fileNameNoExt) },
   })
 
+  const drySnapshot = dry ? runtime.mods.map(m => m.isDisabled) : null
   const res = await applyPlan(plan, dry)
   logPlan(plan, dry)
   for (const f of res.failed) consola.error(`failed: ${f.mod.fileNameNoExt} — ${f.error}`)
 
   clearSession(target.gameDir)
   printRoster(runtime.mods)
+  if (drySnapshot) {
+    runtime.mods.forEach((m, i) => {
+      m.isDisabled = drySnapshot[i]
+    })
+  }
 
   if (input.advise) {
     consola.warn(`tip: combine actions with a restart — \`mctools-reducer restart --${kind} ${queries.map(q => JSON.stringify(q)).join(' ')}\` applies and reboots in one step.`)
@@ -311,7 +337,6 @@ export interface RestartInput {
   disable   : string[]
   enable    : string[]
   only      : string[]
-  except    : string[]
   continue? : boolean
   new?      : boolean
   /** Launch and return immediately; poll readiness with `reducer ready`. */
@@ -344,17 +369,23 @@ export async function runRestart(input: RestartInput): Promise<number> {
     ['disable', input.disable],
     ['enable', input.enable],
     ['only', input.only],
-    ['except', input.except],
   ] as const).filter(([, v]) => v.length > 0)
 
   let plan: ActionPlan | undefined
 
   if (input.full) {
-    if (modes.length) {
-      consola.error('--full cannot be combined with --disable/--enable/--only/--except')
+    if (input.enable.length || input.only.length) {
+      consola.error('--full can only be combined with --disable (use `--full --disable <mods>`)')
       return 1
     }
-    plan = computeAction(runtime.mods, 'full', [])
+    if (input.disable.length) {
+      const dis = resolveMods(runtime.mods, input.disable)
+      if (reportResolveFailures(dis.failures)) return 1
+      plan = computeAction(runtime.mods, 'except', dis.mods)
+    }
+    else {
+      plan = computeAction(runtime.mods, 'full', [])
+    }
   }
   else if (modes.length === 0) {
     plan = { toEnable: [], toDisable: [] } // plain restart: keep current state
@@ -377,7 +408,7 @@ export async function runRestart(input: RestartInput): Promise<number> {
     plan = combined
   }
   else {
-    consola.error('only --disable + --enable may be combined; --only/--except must be used alone')
+    consola.error('only --disable + --enable (or --full + --disable) may be combined; --only must be used alone')
     return 1
   }
 
@@ -390,6 +421,8 @@ export async function runRestart(input: RestartInput): Promise<number> {
   // Renaming while the game holds its jars fails on Windows (file locks) and
   // aborts the restart mid-plan — stop it before touching a single jar.
   if (mutates) await ensureGameStopped(target.launcher, m => consola.log(m), { dry })
+
+  const drySnapshot = dry ? runtime.mods.map(m => m.isDisabled) : null
 
   if (mutates) {
     const guard = guardSession(target.gameDir, runtime.mods, { continue: input.continue, new: input.new })
@@ -405,6 +438,11 @@ export async function runRestart(input: RestartInput): Promise<number> {
     logPlan(plan, dry)
     for (const f of res.failed) consola.error(`failed: ${f.mod.fileNameNoExt} — ${f.error}`)
     if (res.failed.length) {
+      if (drySnapshot) {
+        runtime.mods.forEach((m, i) => {
+          m.isDisabled = drySnapshot[i]
+        })
+      }
       consola.error('aborting restart — free the locked file(s) and rerun with --continue.')
       return 1 // session kept for --continue
     }
@@ -428,6 +466,11 @@ export async function runRestart(input: RestartInput): Promise<number> {
   const patch = await ensurePatchCheckForBoot(target.gameDir, runtime.mods, { dry })
 
   if (dry) {
+    if (drySnapshot) {
+      runtime.mods.forEach((m, i) => {
+        m.isDisabled = drySnapshot[i]
+      })
+    }
     consola.info(`dry run — ${target.isServer ? 'the server was' : 'Minecraft was'} not restarted (assumed).`)
     return 0
   }
@@ -440,31 +483,53 @@ export async function runRestart(input: RestartInput): Promise<number> {
     menu    : input.menu,
   }
 
-  // ----- detached restart: launch and return fast, caller polls `reducer ready` -----
+  // ----- detached restart: verify launcher spawned a JVM, then return -----
   if (input.detach) {
     consola.start(`restarting via ${launcher.name} … (detached)`)
-    const existing = await launcher.getPid()
-    if (existing) {
-      await launcher.kill(existing)
-      consola.log(`killed existing ${launcher.name} PID ${existing}`)
+    if (!mutates) {
+      const existing = await launcher.getPid()
+      if (existing) {
+        await launcher.kill(existing)
+        consola.log(`killed existing ${launcher.name} PID ${existing}`)
+        await sleep(1000)
+      }
     }
-    await sleep(3000) // let the OS release file handles before relaunch
     if (!target.isServer) {
       await writeWorldDescriptor(target.gameDir, resolveWorldLaunchDescriptor(launchOpts))
     }
+    writeEnabledRosterFile(target.gameDir, runtime.mods)
     const launchTs = Date.now()
     claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart --detach', gamePid: null, launchedAt: launchTs, fresh: true })
     await launcher.launch(launchOpts)
+
+    const verifyEnv = Number(process.env.REDUCER_DETACH_VERIFY_MS)
+    const verifyMs = Number.isFinite(verifyEnv) && verifyEnv > 0 ? verifyEnv : 15_000
     let launchedPid = await launcher.getPid().catch(() => null)
-    for (let waited = 0; !launchedPid && waited < 2000; waited += 500) {
+    let earlyDiag: string | null = null
+    for (let waited = 0; !launchedPid && waited < verifyMs; waited += 500) {
       await sleep(500)
       launchedPid = await launcher.getPid().catch(() => null)
+      if (!launchedPid && waited >= 3000) {
+        earlyDiag = await launcher.diagnoseLaunchFailure?.(launchTs).catch(() => null) ?? null
+        if (earlyDiag) break
+      }
     }
+    if (!launchedPid) {
+      const diag = earlyDiag ?? (await launcher.diagnoseLaunchFailure?.(launchTs, { final: true }).catch(() => null) ?? null)
+      clearAgentLeaseIfAllowed({ gameDir: target.gameDir, isServer: target.isServer })
+      if (patch.flipped) await restorePatchCheckFlag(target.gameDir, { dry })
+      appendAutomationLog(target.gameDir, 'restart_launch', { isServer: target.isServer, detach: true, pid: null, failed: true, ...launchOpts })
+      consola.error(`launch failed via ${launcher.name}: no JVM appeared within ${Math.round(verifyMs / 1000)}s.`)
+      if (diag) process.stderr.write(`${diag}\n`)
+      return 1
+    }
+
     claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart --detach', gamePid: launchedPid, launchedAt: launchTs })
     appendAutomationLog(target.gameDir, 'restart_launch', { isServer: target.isServer, detach: true, pid: launchedPid, ...launchOpts })
-    if (!target.isServer) kickPlaceWindow(true, launchedPid ?? undefined)
+    if (!target.isServer) kickPlaceWindow(true, launchedPid, target.gameDir)
     if (patch.flipped) kickPatchCheckRestore(target.gameDir)
-    consola.success(`launched via ${launcher.name}: ${await describeLauncher(launcher)}. Poll with \`reducer ready${input.menu ? ' --menu' : ''}\` (or \`reducer ready --wait${input.menu ? ' --menu' : ''}\`).`)
+    consola.success(`launched via ${launcher.name} (pid=${launchedPid}): ${await describeLauncher(launcher)}. Poll with \`reducer ready${input.menu ? ' --menu' : ''}\` (or \`reducer ready --wait${input.menu ? ' --menu' : ''}\`).`)
+    process.stderr.write(`${SYNC_FIRST_TIP}\n`)
     return 0
   }
 
@@ -478,8 +543,8 @@ export async function runRestart(input: RestartInput): Promise<number> {
     if (placerKicked || target.isServer) return
     placerKicked = true
     launcher.getPid()
-      .then(pid => kickPlaceWindow(false, pid ?? undefined))
-      .catch(() => kickPlaceWindow(false))
+      .then(pid => kickPlaceWindow(false, pid ?? undefined, target.gameDir))
+      .catch(() => kickPlaceWindow(false, undefined, target.gameDir))
   }
   // A wedged boot used to print the same heartbeat as a healthy one, so it read as
   // progress for as long as the operator was willing to wait. Name the stall instead.
@@ -493,12 +558,14 @@ export async function runRestart(input: RestartInput): Promise<number> {
       if (!target.isServer) {
         await writeWorldDescriptor(target.gameDir, resolveWorldLaunchDescriptor(launchOpts))
       }
+      writeEnabledRosterFile(target.gameDir, runtime.mods)
       claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart', gamePid: null, launchedAt: launchTs })
     },
     log       : m => consola.log(m),
-    onProgress: ({ elapsed, lastLine, stalledMs }) => {
+    onProgress: ({ elapsed, lastLine, stalledMs, activity }) => {
       kickPlacerOnce()
-      const stall = stalledMs >= STALL_WARN_MS ? ` · no log output for ${fmtSec(stalledMs)}` : ''
+      const act = activity ? ` (${activity})` : ''
+      const stall = stalledMs >= STALL_WARN_MS ? ` · no log output for ${fmtSec(stalledMs)}${act}` : ''
       consola.log(`  booting ${fmtSec(elapsed)}${stall} · ${trimLine(lastLine)}`)
       const hint = !hinted && stalledMs >= STALL_WARN_MS ? stallHint(lastLine) : null
       if (hint) {
@@ -550,6 +617,7 @@ export async function runRestart(input: RestartInput): Promise<number> {
   }
   if (result.outcome === 'stalled') {
     consola.error(`LOAD ✗ ${game} stalled during boot/world join — not waiting out the timeout.`)
+    if (result.crashSummary) process.stderr.write(`${result.crashSummary}\n`)
     explainStage()
     return 1
   }
@@ -597,11 +665,18 @@ export async function runReady(input: ReadyInput): Promise<number> {
   const signals = probeSignals(target.ready)
   const { liveGamePid } = await guardParallelAgent(target, input.wait ? 'ready --wait' : 'ready', { mutating: false })
 
+  const lease = readAgentLease(target.gameDir)
+  const since = lease && lease.launchedAt > 0 ? lease.launchedAt : Date.now() - 60_000
+
   if (!input.wait) {
-    const v = await probeReadyNow(target.gameDir, signals, launcher, { isServer: target.isServer, shot: false, menuOnly: input.menu })
+    const v = await probeReadyNow(target.gameDir, signals, launcher, { isServer: target.isServer, shot: false, menuOnly: input.menu, since, pid: liveGamePid })
     if (v.ready) consola.success(`ready ✔ ${v.reason}`)
     else consola.warn(`not ready ✗ ${v.reason}`)
+    if (v.diagnostics) {
+      for (const d of v.diagnostics.split('\n')) out(`DIAG    ${d}`)
+    }
     for (const line of formatTelemetryLines(v.telemetry)) out(line)
+    if (v.running && !v.ready && !v.stalled) process.stderr.write(`${SYNC_FIRST_TIP}\n`)
     if (v.running) touchAgentLeaseIfOwned({ gameDir: target.gameDir, isServer: target.isServer, command: 'ready', gamePid: liveGamePid })
     appendAutomationLog(target.gameDir, 'ready', { isServer: target.isServer, wait: false, menu: Boolean(input.menu), ready: v.ready, running: v.running, reason: v.reason })
     return v.ready ? 0 : 1
@@ -609,8 +684,8 @@ export async function runReady(input: ReadyInput): Promise<number> {
 
   const v = await waitUntilReady(target.gameDir, signals, launcher, {
     timeoutMs: input.timeout,
-    // The boot that precedes this call is the only one that can be blamed.
-    since    : Date.now() - 60_000,
+    // Anchor to AgentLease.launchedAt when present so detached boots keep their full crash window.
+    since,
     isServer : target.isServer,
     shot     : false,
     menuOnly : input.menu,
@@ -672,11 +747,58 @@ export interface FindInput {
   dependents  : boolean
   /** Resolve against the server's mod set instead of the client's. */
   server?     : boolean
+  list?       : boolean
+  json?       : boolean
 }
 
 export async function runFind(input: FindInput): Promise<number> {
   const target = await openTarget({ mcPath: input.mcPath, server: input.server, provision: true })
   const runtime = await rosterOf(target)
+  if (input.json) {
+    if (input.list && !input.queries.length) {
+      out(JSON.stringify(runtime.mods.map(m => ({
+        status     : 'ok',
+        fileName   : m.fileName,
+        path       : `./mods/${m.fileName}`,
+        displayName: m.displayName,
+        enabled    : m.enabled,
+        modids     : m.modids,
+        ...input.dependencies ? { dependencies: m.dependencies.map(d => d.fileName) } : {},
+        ...input.dependents ? { dependents: [...m.dependents].map(d => d.fileName) } : {},
+      })), null, 2))
+      return 0
+    }
+    const items = input.queries.map((q) => {
+      const r = resolveMod(runtime.mods, q)
+      if (r.kind !== 'ok') {
+        return {
+          query     : q,
+          status    : r.kind,
+          candidates: r.kind === 'ambiguous' ? r.candidates.map(c => c.fileName) : [],
+        }
+      }
+      return {
+        query      : q,
+        status     : 'ok',
+        match      : r.reason,
+        fileName   : r.mod.fileName,
+        path       : `./mods/${r.mod.fileName}`,
+        displayName: r.mod.displayName,
+        enabled    : r.mod.enabled,
+        modids     : r.mod.modids,
+        ...input.dependencies ? { dependencies: r.mod.dependencies.map(d => d.fileName) } : {},
+        ...input.dependents ? { dependents: [...r.mod.dependents].map(d => d.fileName) } : {},
+      }
+    })
+    out(JSON.stringify(items, null, 2))
+    return items.some(i => i.status !== 'ok') ? 1 : 0
+  }
+  if (input.list && !input.queries.length) {
+    for (const m of runtime.mods) {
+      out(`${m.enabled ? 'enabled ' : 'disabled'} ./mods/${m.fileName} — ${m.displayName}`)
+    }
+    return 0
+  }
   const lines = formatFind(runtime.mods, input.queries, {
     dependencies: input.dependencies,
     dependents  : input.dependents,
@@ -690,23 +812,71 @@ export async function runFind(input: FindInput): Promise<number> {
  * `--server` this doubles as the provision-only command: the game dir is
  * brought up to date and reported on, but nothing is launched.
  */
-export async function runStatus(mcPath: string, server = false): Promise<number> {
+export async function runStatus(
+  mcPath: string,
+  server = false,
+  opts: { list?: boolean, json?: boolean } = {}
+): Promise<number> {
   const target = await openTarget({ mcPath, server, provision: true })
-  reportProvision(target)
+  if (!opts.json) reportProvision(target)
   const { liveGamePid } = await guardParallelAgent(target, 'status', { mutating: false })
   const runtime = await rosterOf(target)
   // Lead with liveness so "what's happening right now" is the first line.
   const launcher = target.launcher
-  const v = await probeReadyNow(target.gameDir, probeSignals(target.ready), launcher, { isServer: target.isServer, shot: false })
+  const v = await probeReadyNow(target.gameDir, probeSignals(target.ready), launcher, { isServer: target.isServer, shot: false, pid: liveGamePid })
+  const launchAt = readAgentLease(target.gameDir)?.launchedAt ?? 0
+  const bootAtMs = v.telemetry?.uptimeMs ? Date.now() - v.telemetry.uptimeMs : 0
+  const logs = await collectLogFreshness(target.gameDir, launchAt, bootAtMs)
+  appendAutomationLog(target.gameDir, 'status', { isServer: target.isServer, ready: v.ready, running: v.running, reason: v.reason })
+
+  if (opts.json) {
+    const enabledCount = runtime.mods.filter(m => m.enabled).length
+    const missing = runtime.warnings.filter(w => w.kind === 'noDependencies' || w.kind === 'missingDependency')
+    const activeMissing = missing.filter(w => w.data?.parent?.enabled !== false).length
+    out(JSON.stringify({
+      game: {
+        ready      : v.ready,
+        running    : v.running,
+        stalled    : Boolean(v.stalled),
+        pid        : v.running ? liveGamePid : null,
+        reason     : v.reason,
+        diagnostics: v.diagnostics ?? null,
+      },
+      telemetry: v.telemetry ?? null,
+      logs,
+      roster   : {
+        enabled : enabledCount,
+        disabled: runtime.mods.length - enabledCount,
+        total   : runtime.mods.length,
+      },
+      unresolvedDependencies: {
+        active  : activeMissing,
+        disabled: missing.length - activeMissing,
+      },
+      ...opts.list
+        ? {
+            mods: runtime.mods.map(m => ({
+              fileName   : m.fileName,
+              displayName: m.displayName,
+              enabled    : m.enabled,
+              addonID    : m.addon?.addonID ?? null,
+              modids     : m.modids,
+            })),
+          }
+        : {},
+    }, null, 2))
+    return 0
+  }
+
   const pidPart = v.running && liveGamePid ? ` · pid=${liveGamePid}` : ''
   out(`GAME    ${v.ready ? 'ready' : 'not ready'}${pidPart} — ${v.reason}`)
+  if (v.diagnostics) {
+    for (const d of v.diagnostics.split('\n')) out(`DIAG    ${d}`)
+  }
   if (!v.telemetry && !target.isServer) {
     out(`AGENT   reachable=false (port=${target.ready.tcpPort ?? 'none'})`)
   }
   for (const line of formatTelemetryLines(v.telemetry)) out(line)
-  const launchAt = readAgentLease(target.gameDir)?.launchedAt ?? 0
-  const bootAtMs = v.telemetry?.uptimeMs ? Date.now() - v.telemetry.uptimeMs : 0
-  const logs = await collectLogFreshness(target.gameDir, launchAt, bootAtMs)
   for (const l of logs) {
     if (!l.exists) {
       out(`LOG     ${l.name.padEnd(20)} missing`)
@@ -716,11 +886,15 @@ export async function runStatus(mcPath: string, server = false): Promise<number>
     const errs = l.errors != null ? ` · errors=${l.errors} · warnings=${l.warnings ?? 0}` : ''
     out(`LOG     ${l.name.padEnd(20)} ${status.padEnd(5)} · age=${fmtSec(l.ageMs)} · size=${humanSize(l.sizeBytes)}${errs}`)
   }
-  appendAutomationLog(target.gameDir, 'status', { isServer: target.isServer, ready: v.ready, running: v.running, reason: v.reason })
   out(summarizeRoster(runtime.mods))
   warnLostCapabilities(runtime.mods, target.capabilities)
   for (const l of summarizeDiagnostics(runtime.warnings)) out(l)
   for (const l of summarizeWeight(runtime.mods)) out(l)
+  if (opts.list) {
+    for (const m of runtime.mods) {
+      out(`MOD     ${m.enabled ? 'enabled ' : 'disabled'} ./mods/${m.fileName} — ${m.displayName}`)
+    }
+  }
   return 0
 }
 

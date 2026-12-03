@@ -6,9 +6,13 @@ export type ActionKind = 'disable' | 'enable' | 'only' | 'except' | 'full'
 
 export interface ActionPlan {
   /** Mods that must end up enabled (already-closed under dependencies). */
-  toEnable : Mod[]
+  toEnable   : Mod[]
   /** Mods that must end up disabled (already-closed under dependents). */
-  toDisable: Mod[]
+  toDisable  : Mod[]
+  /** Optional human-readable triggers explaining why each mod was disabled. */
+  whyDisable?: Map<Mod, string[]>
+  /** Optional human-readable triggers explaining why each mod was enabled. */
+  whyEnable? : Map<Mod, string[]>
 }
 
 export interface ConflictPlan {
@@ -18,6 +22,36 @@ export interface ConflictPlan {
 
 function arr(set: Set<Mod>): Mod[] {
   return [...set]
+}
+
+function addReason(map: Map<Mod, string[]>, mod: Mod, reason: string): void {
+  const list = map.get(mod) ?? []
+  if (!list.includes(reason)) list.push(reason)
+  map.set(mod, list)
+}
+
+function traceDependentReasons(targets: Mod[]): Map<Mod, string[]> {
+  const why = new Map<Mod, string[]>()
+  for (const root of targets) {
+    addReason(why, root, 'requested')
+    const sub = dependentsClosure([root])
+    for (const m of sub) {
+      if (m !== root) addReason(why, m, `dependent of ${root.displayName}`)
+    }
+  }
+  return why
+}
+
+function traceDependencyReasons(targets: Mod[]): Map<Mod, string[]> {
+  const why = new Map<Mod, string[]>()
+  for (const root of targets) {
+    addReason(why, root, 'requested')
+    const sub = dependencyClosure([root])
+    for (const m of sub) {
+      if (m !== root) addReason(why, m, `dependency of ${root.displayName}`)
+    }
+  }
+  return why
 }
 
 /**
@@ -36,24 +70,34 @@ export function computeAction(allMods: Mod[], kind: ActionKind, targets: Mod[]):
       return { toEnable: allMods.filter(m => m.disabled), toDisable: [] }
     case 'disable': {
       const down = dependentsClosure(targets)
-      return { toEnable: [], toDisable: arr(down).filter(m => m.enabled) }
+      return {
+        toEnable  : [],
+        toDisable : arr(down).filter(m => m.enabled),
+        whyDisable: traceDependentReasons(targets),
+      }
     }
     case 'enable': {
       const up = dependencyClosure(targets)
-      return { toEnable: arr(up).filter(m => m.disabled), toDisable: [] }
+      return {
+        toEnable : arr(up).filter(m => m.disabled),
+        toDisable: [],
+        whyEnable: traceDependencyReasons(targets),
+      }
     }
     case 'only': {
       const keep = dependencyClosure(targets)
       return {
         toEnable : arr(keep).filter(m => m.disabled),
         toDisable: allMods.filter(m => !keep.has(m) && m.enabled),
+        whyEnable: traceDependencyReasons(targets),
       }
     }
     case 'except': {
       const kill = dependentsClosure(targets)
       return {
-        toEnable : allMods.filter(m => !kill.has(m) && m.disabled),
-        toDisable: arr(kill).filter(m => m.enabled),
+        toEnable  : allMods.filter(m => !kill.has(m) && m.disabled),
+        toDisable : arr(kill).filter(m => m.enabled),
+        whyDisable: traceDependentReasons(targets),
       }
     }
   }
@@ -71,8 +115,10 @@ export function computeCombined(disableTargets: Mod[], enableTargets: Mod[]): Ac
   const conflict = [...down].filter(m => up.has(m))
   if (conflict.length) return { conflict }
   return {
-    toEnable : [...up].filter(m => m.disabled),
-    toDisable: [...down].filter(m => m.enabled),
+    toEnable  : [...up].filter(m => m.disabled),
+    toDisable : [...down].filter(m => m.enabled),
+    whyDisable: traceDependentReasons(disableTargets),
+    whyEnable : traceDependencyReasons(enableTargets),
   }
 }
 

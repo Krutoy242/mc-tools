@@ -2,12 +2,15 @@ import type { Branch, ReducerConfig } from './config.js'
 
 import type { MCInstance } from './minecraftinstance.js'
 import type { ModdedAddon } from './Mod.js'
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { naturalSort } from '@mctools/utils/natural-sort'
 import levenshtein from 'fast-levenshtein'
 import { join, resolve } from 'pathe'
 import { glob, globSync } from 'tinyglobby'
 
+import { createReducerCache } from './cache.js'
+import { loadJarDeps } from './jarDeps.js'
 import { DependencyLevel, Mod, purify } from './Mod.js'
 
 /** Levenshtein gap below which a fuzzy filename match is considered ambiguous. */
@@ -115,11 +118,29 @@ export class ModStore {
       this.mods.push(mod)
     }
 
+    const providedIds = new Set<number>()
+    const providedModids = new Set<string>()
+    for (const p of config.provided ?? []) {
+      if (typeof p === 'number') providedIds.add(p)
+      else providedModids.add(p.trim().toLowerCase())
+    }
+    const hasCleanroomMod = this.mods.some(m => purify(m.fileName)?.toLowerCase().includes('cleanroom-relauncher'))
+    const isCleanroom = hasCleanroomMod
+      || mcInstance.baseModLoader?.name?.toLowerCase().includes('cleanroom')
+      || existsSync(join(mcPath, 'config', 'relauncher.json'))
+    if (isCleanroom) {
+      providedIds.add(419286) // MixinBooter (built into Cleanroom)
+      providedIds.add(357178) // MixinBootstrap (built into Cleanroom)
+      providedModids.add('mixinbooter')
+      providedModids.add('mixinbootstrap')
+    }
+
     // CF-defined dependencies
     for (const m of this.mods) {
       const cfDependencies = m.addon?.installedFile.dependencies ?? []
       const required = cfDependencies.filter(({ type }) => type === DependencyLevel.Required)
       const deps = required.map((d) => {
+        if (providedIds.has(d.addonId)) return undefined
         const r = mcInstance.installedAddons.find(o =>
           o.addonID === d.addonId
           || config.forks[d.addonId]?.includes(o.addonID)
@@ -137,6 +158,42 @@ export class ModStore {
         .filter((m): m is Mod => !!m)
 
       m.addDependency(deps)
+    }
+
+    // Embedded @Mod / mcmod.info dependencies (cached per jar)
+    let jarCache: ReturnType<typeof createReducerCache> | undefined
+    try {
+      jarCache = createReducerCache(mcPath)
+    }
+    catch { /* read-only pack */ }
+    const byModId = new Map<string, Mod[]>()
+    const jarMetaMap = new Map<Mod, NonNullable<Awaited<ReturnType<typeof loadJarDeps>>>>()
+    const CONCURRENCY = 16
+    for (let i = 0; i < this.mods.length; i += CONCURRENCY) {
+      const batch = this.mods.slice(i, i + CONCURRENCY)
+      const results = await Promise.all(batch.map(async m => loadJarDeps(modsPath, m.fileName, jarCache).catch(() => null)))
+      batch.forEach((m, idx) => {
+        const info = results[idx]
+        if (!info) return
+        jarMetaMap.set(m, info)
+        m.modids = info.modids
+        for (const id of info.modids) {
+          const arr = byModId.get(id) ?? []
+          arr.push(m)
+          byModId.set(id, arr)
+        }
+      })
+    }
+    for (const [m, info] of jarMetaMap) {
+      for (const reqId of info.required) {
+        if (providedModids.has(reqId)) continue
+        const targets = byModId.get(reqId)
+        if (targets?.length === 1) m.addDependency(targets[0])
+      }
+      if (info.needsScala) {
+        const scala = byModId.get('scalar')
+        if (scala?.length === 1) m.addDependency(scala[0])
+      }
     }
 
     // Custom dependencies

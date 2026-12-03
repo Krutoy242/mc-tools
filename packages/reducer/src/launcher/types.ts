@@ -12,15 +12,17 @@ export interface LaunchOptions {
 
 export interface Launcher {
   /** Short name for diagnostics, e.g. `prismlauncher`. */
-  readonly name: string
+  readonly name         : string
   /** One-line "what is being booted", e.g. `E2EE · MC 1.12.2 · Forge 14.23.5.2860`. */
-  describe?    : () => Promise<string>
+  describe?             : () => Promise<string>
   /** PID of the running game process for this instance, or `null` if stopped. */
-  getPid       : () => Promise<number | null>
+  getPid                : () => Promise<number | null>
   /** Launch the game detached; resolves once the launch was issued. */
-  launch       : (opts?: LaunchOptions) => Promise<void>
+  launch                : (opts?: LaunchOptions) => Promise<void>
   /** Kill the game (graceful close, then force) and any sidecar watchdogs. */
-  kill         : (pid: number) => Promise<void>
+  kill                  : (pid: number) => Promise<void>
+  /** Inspect launcher logs/windows to explain why no JVM appeared after launch. */
+  diagnoseLaunchFailure?: (sinceTs: number, opts?: { final?: boolean }) => Promise<string | null>
 }
 
 /**

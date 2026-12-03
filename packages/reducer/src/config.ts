@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -135,6 +136,8 @@ export const ReducerConfigSchema = z.object({
   dependencies: BranchSchema.default({}),
   dependents  : BranchSchema.default({}),
   forks       : z.record(z.string(), z.array(z.number())).default({}),
+  /** Addon IDs or modids provided natively by the loader (e.g. Cleanroom MixinBooter). */
+  provided    : z.array(z.union([z.number(), z.string()])).default([]),
   launcher    : LauncherConfigSchema.default({ kind: 'prism' }),
   ready       : ReadyConfigSchema.default({ quietMs: 8000, maxMs: 900_000 }),
   /** Logs scanned for ERROR/FATAL after load (skipped if absent). Warning-only. */
@@ -160,11 +163,45 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 
 type AnyConfig = Record<string, unknown>
 
+const BUNDLED_FILENAMES = [
+  'reducer.config.yml',
+  'reducer.config.yaml',
+  'reducer.config.json',
+  'reducer.config.ts',
+  'reducer.config.mts',
+  'reducer.config.js',
+  'reducer.config.mjs',
+]
+
+function findBundledDir(baseDir: string): string | undefined {
+  for (const dir of [baseDir, join(baseDir, '../src')]) {
+    if (BUNDLED_FILENAMES.some(name => existsSync(join(dir, name)))) return dir
+  }
+  return undefined
+}
+
+/**
+ * Load and validate the bundled default `reducer.config.yml`. Falls back to
+ * `../src` when running uncopied from `dist/` and throws explicitly if missing
+ * so a broken build never silently drops all forks/dependencies.
+ */
+export async function loadBundledDefaultConfig(baseDir = __dirname): Promise<ReducerConfig> {
+  const dir = findBundledDir(baseDir)
+  if (!dir) {
+    throw new Error(`Bundled reducer.config not found next to ${baseDir}`)
+  }
+  const bundled = await loadConfig<AnyConfig>({
+    cwd        : dir,
+    name       : 'reducer',
+    rcFile     : false,
+    globalRc   : false,
+    packageJson: false,
+  })
+  return validate(bundled.config, 'bundled default')
+}
+
 export async function getConfig(cwd: string): Promise<ReducerConfig> {
-  const defaultConfig = validate(
-    (await loadConfig<AnyConfig>({ cwd: __dirname, name: 'reducer' })).config,
-    'bundled default'
-  )
+  const defaultConfig = await loadBundledDefaultConfig(__dirname)
 
   const merged = (await loadConfig<AnyConfig>({
     cwd,

@@ -32,7 +32,6 @@ describe('failure handling', () => {
       disable: ['Core Lib'],
       enable : ['Alpha'],
       only   : [],
-      except : [],
     })
     expect(code).toBe(1)
   })

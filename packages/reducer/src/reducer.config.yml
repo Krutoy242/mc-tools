@@ -40,7 +40,7 @@ dependencies:
     - LibNine
     - Tinkers' Antique
   Thaumic Energistics -: AE2 Unofficial
-  Loot Capacitor Tooltips: ^Ender IO$
+  Loot Capacitor Tooltips: '^(Ender IO|EnderIO CEu)$'
   Compact Solars: Industrial Craft
   Deep Blood Evolution:
     - Deep Mob Evolution
@@ -108,7 +108,7 @@ dependents:
     - Vampirism
     - Water Power
     - Xaero Plus
-    - ^XNet
+    - '^(?:ZNet|XNet-\d)'
     - ZeroCore
     - Tinkers' Evolution
 

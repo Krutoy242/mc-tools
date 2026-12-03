@@ -1,3 +1,4 @@
+import type { ActivityProbe } from './activity.js'
 import type { ClientTelemetry, Launcher, LaunchOptions, MonitorResult } from './types.js'
 import { Buffer } from 'node:buffer'
 import fs from 'node:fs/promises'
@@ -6,6 +7,7 @@ import process from 'node:process'
 import { StringDecoder } from 'node:string_decoder'
 import { join, relative } from 'pathe'
 import { readAgentLease } from '../session/agentLease.js'
+import { createActivityMonitor } from './activity.js'
 import { describeLauncher } from './types.js'
 
 const TICK_MS = 1000
@@ -47,6 +49,29 @@ const MISSING_MODS_RE = /saved with mod .* appears to be missing|Unidentified ma
 const DISCONNECT_RE = /lost connection:|ServerStopping|Stopping server|Stopping singleplayer server|Unloading dimension 0\b|You have just opened GuiDisconnected/i
 const BOOT_START_RE = /Forge Mod Loader version .* loading|Preparing Cleanroom|Launching minecraft/i
 const LOADING_SCREENS = new Set(['GuiScreenWorking', 'GuiDownloadTerrain', 'GuiConnecting'])
+export const FATAL_SCREEN_RE = /(?:InitError|MemoryError|FatalError|ErrorScreen|CrashScreen|CustomModLoadingError|ModsMissing|MissingMods|WrongMinecraftVersion|DuplicateMods|SortingException)/i
+export const FATAL_BOOT_LOG_RE = /(?:There was a severe problem during mod loading|The state engine was in incorrect state|Errors? occurred during mod loading|MissingModsException:|MultipleModsErrored:|CustomModLoadingErrorDisplayException:|WrongMinecraftVersionException:|DuplicateModsFoundException:|ModSortingException:|A problem occurred running the Server launcher|An exception was thrown, the game will display an error screen|Fatal FML error)/i
+
+/**
+ * Real FML failures name the thrown exception type followed by its message
+ * (`MissingModsException: Mod a requires b`). Mixin/CleanMix transform traces
+ * print the same class *names* while walking the classpath
+ * (`Added class metadata for net/minecraftforge/fml/common/MissingModsException to
+ * metadata cache`), so matching the bare name declared every full boot broken.
+ */
+const FATAL_CLASS_MENTION_RE = /Added class metadata|to metadata cache|\[CleanMix\]|Mixins? (?:List|Config)/i
+
+/**
+ * Does this log text contain a genuine "mod loading failed" line? Class names
+ * printed by mixin transforms are skipped — see `FATAL_CLASS_MENTION_RE`.
+ */
+export function hasFatalBootLine(text: string): boolean {
+  for (const line of text.split(/\r?\n/)) {
+    if (FATAL_CLASS_MENTION_RE.test(line)) continue
+    if (FATAL_BOOT_LOG_RE.test(line)) return true
+  }
+  return false
+}
 
 /** Extract missing registry IDs (e.g. `villagenames:lunaringoldbrick`) from debug.log text. */
 export function extractMissingIds(text: string): string[] {
@@ -235,6 +260,10 @@ export function dbgLogPath(mcDir: string): string {
   return join(mcDir, 'logs', 'debug.log')
 }
 
+export function latestLogPath(mcDir: string): string {
+  return join(mcDir, 'logs', 'latest.log')
+}
+
 export function ctLogPath(mcDir: string): string {
   return join(mcDir, 'crafttweaker.log')
 }
@@ -354,6 +383,8 @@ export interface ReadyVerdict {
   reason      : string
   /** Is a game process alive at all? A dead game never becomes ready. */
   running     : boolean
+  /** Observed live process PID when running. */
+  pid?        : number | null
   /** True when the boot/client is stuck on a modal/disconnect and will not become ready on its own. */
   stalled?    : boolean
   /** Crash report / last FATAL block when an init-error screen or fatal state is detected. */
@@ -363,10 +394,16 @@ export interface ReadyVerdict {
 }
 
 export interface ProbeOptions {
-  isServer?: boolean
-  shot?    : boolean
+  isServer?     : boolean
+  shot?         : boolean
   /** Return ready at the main menu (only when the caller explicitly passes --menu). */
-  menuOnly?: boolean
+  menuOnly?     : boolean
+  /** Lower bound timestamp for associating crash reports/logs with the current boot. */
+  since?        : number
+  /** Pre-resolved PID (e.g. from guardParallelAgent) to avoid duplicate process queries. */
+  pid?          : number | null
+  /** Optional activity monitor used when debug.log stalls pre-FML. */
+  activityProbe?: ActivityProbe
 }
 
 export interface LogFreshnessEntry {
@@ -438,7 +475,7 @@ function evaluateAgentTelemetry(
   st: ClientTelemetry,
   opts: { menuOnly?: boolean, hasPattern?: boolean }
 ): { ready: boolean, stalled?: boolean, reason: string } {
-  if (st.screen === 'GuiInitErrorScreen' || st.screen === 'GuiMemoryErrorScreen' || st.screen === 'GuiErrorScreen' || st.screen === 'GuiFatalError') {
+  if (FATAL_SCREEN_RE.test(st.screen)) {
     return { ready: false, stalled: true, reason: `Minecraft initialization failed at ${st.screen}` }
   }
   if (st.screen === 'GuiConfirmation' || st.screen === 'GuiNotification') {
@@ -511,11 +548,11 @@ export async function probeReadyNow(
   launcher: Launcher,
   opts    : ProbeOptions = {}
 ): Promise<ReadyVerdict> {
-  const pid = await launcher.getPid()
+  const pid = opts.pid !== undefined ? opts.pid : await launcher.getPid()
   const preSt = !pid && !opts.isServer && signals.port
     ? await queryAgentState(signals.port, 1500, opts.shot ?? false)
     : null
-  if (!pid && !preSt) return { ready: false, running: false, reason: 'game is not running' }
+  if (!pid && !preSt) return { ready: false, running: false, pid: null, reason: 'game is not running' }
 
   const lease = readAgentLease(mcDir)
   const launchAt = lease?.launchedAt ?? 0
@@ -530,9 +567,10 @@ export async function probeReadyNow(
       return {
         ready  : ev.ready,
         running: true,
+        pid    : pid ?? null,
         ...ev.stalled ? { stalled: true } : {},
-        ...st.screen === 'GuiInitErrorScreen' || st.screen === 'GuiMemoryErrorScreen' || st.screen === 'GuiErrorScreen' || st.screen === 'GuiFatalError'
-          ? { diagnostics: await deathReport(mcDir, launchAt) ?? undefined }
+        ...FATAL_SCREEN_RE.test(st.screen)
+          ? { diagnostics: await deathReport(mcDir, opts.since ?? launchAt) ?? undefined }
           : {},
         reason   : ev.reason,
         telemetry: st,
@@ -542,12 +580,54 @@ export async function probeReadyNow(
 
   // After `restart`/`restart --detach`, ignore debug.log from the previous boot until
   // the newly spawned JVM opens/writes it (fixes false ready right after launch).
-  if (launchAt > 0 && dbgMtime < launchAt) {
+  // A crash before the new debug.log exists and a JVM that never writes it (wedged,
+  // or downloading in the Cleanroom relauncher slot) are still visible now, so those
+  // two probes run first instead of answering "waiting" until the timeout.
+  const freshLog = !(launchAt > 0 && dbgMtime < launchAt)
+
+  const crashAnchor = opts.since ?? (launchAt > 0 ? launchAt : (dbgMtime > 0 ? dbgMtime - 30_000 : Date.now() - 60_000))
+  const liveCrash = await findNewestCrashReport(mcDir, crashAnchor)
+  if (liveCrash) {
+    return {
+      ready      : false,
+      running    : true,
+      stalled    : true,
+      reason     : 'crash report written while running',
+      diagnostics: await deathReport(mcDir, crashAnchor) ?? undefined,
+    }
+  }
+
+  if (!freshLog) {
+    const sinceLaunch = Date.now() - launchAt
+    if (opts.activityProbe && !opts.isServer && pid && sinceLaunch >= STALL_MS) {
+      const act = await opts.activityProbe(pid, sinceLaunch)
+      if (act && (act.kind === 'wedged' || act.kind === 'halted')) {
+        return {
+          ready      : false,
+          running    : true,
+          stalled    : true,
+          reason     : `${act.reason} before the new boot wrote debug.log (${fmtDur(sinceLaunch)} since launch)`,
+          diagnostics: act.detail,
+        }
+      }
+    }
     return { ready: false, running: true, reason: 'waiting for new boot log (debug.log predates current launch)' }
   }
 
   const tail = await tailText(dbgPath, 256 * 1024)
   const readyInLog = Boolean(signals.pattern && hasReadyAfterDisconnect(tail, signals.pattern))
+  if (!readyInLog && !FML_LOADED.test(tail)) {
+    const fatalLog = await detectFatalBootLog(mcDir, opts.since ?? launchAt, tail, signals.pattern)
+    if (fatalLog) {
+      return {
+        ready      : false,
+        running    : true,
+        stalled    : true,
+        reason     : fatalLog.reason,
+        diagnostics: fatalLog.diagnostics,
+      }
+    }
+  }
   if (signals.pattern && !readyInLog && quiet >= DEFAULT_QUIET_MS) {
     const wide = sliceCurrentAttempt(await tailText(dbgPath, 2 * 1024 * 1024), signals.pattern)
     if (MISSING_MODS_RE.test(wide)) {
@@ -602,6 +682,25 @@ export async function probeReadyNow(
   if (quiet < STALL_MS) return { ready: false, running: true, reason: 'still loading (no FML-loaded line yet)' }
   const last = lastLineOf(tail)
   const hint = stallHint(last)
+  if (opts.activityProbe && !opts.isServer && pid) {
+    const act = await opts.activityProbe(pid, quiet)
+    if (act && (act.kind === 'wedged' || act.kind === 'halted')) {
+      return {
+        ready      : false,
+        running    : true,
+        stalled    : true,
+        reason     : `${act.reason} — silent for ${fmtDur(quiet)} — last line: ${last}${hint ? ` — ${hint}` : ''}`,
+        diagnostics: act.detail,
+      }
+    }
+    if (act && act.kind === 'active') {
+      return {
+        ready  : false,
+        running: true,
+        reason : `still loading (${act.reason}), debug.log silent for ${fmtDur(quiet)} — last line: ${last}${hint ? ` — ${hint}` : ''}`,
+      }
+    }
+  }
   return {
     ready  : false,
     running: true,
@@ -611,19 +710,20 @@ export async function probeReadyNow(
 
 export interface WaitOptions {
   /** Give up after this long with the game still loading. */
-  timeoutMs: number
+  timeoutMs     : number
   /** Poll period (default 2s). */
-  pollMs?  : number
+  pollMs?       : number
   /** How long the process may stay invisible right after a launch (default 60s). */
-  launchMs?: number
+  launchMs?     : number
   /** Consecutive process-less polls before the game counts as dead (default 3). */
-  strikes? : number
+  strikes?      : number
   /** Only crash reports newer than this belong to this boot (default: now). */
-  since?   : number
-  isServer?: boolean
-  shot?    : boolean
-  menuOnly?: boolean
-  onPoll?  : (verdict: ReadyVerdict, elapsed: number) => void
+  since?        : number
+  isServer?     : boolean
+  shot?         : boolean
+  menuOnly?     : boolean
+  activityProbe?: ActivityProbe
+  onPoll?       : (verdict: ReadyVerdict, elapsed: number) => void
 }
 
 export interface WaitVerdict extends ReadyVerdict {
@@ -650,11 +750,18 @@ export async function waitUntilReady(
   const strikes = opts.strikes ?? 3
   const start = Date.now()
   const since = opts.since ?? start
+  const activityProbe = opts.activityProbe ?? (!opts.isServer ? createActivityMonitor(mcDir) : undefined)
   let everRan = false
   let misses = 0
 
   for (;;) {
-    const verdict = await probeReadyNow(mcDir, signals, launcher, { isServer: opts.isServer, shot: false, menuOnly: opts.menuOnly })
+    const verdict = await probeReadyNow(mcDir, signals, launcher, {
+      isServer: opts.isServer,
+      shot    : false,
+      menuOnly: opts.menuOnly,
+      since,
+      activityProbe,
+    })
     const elapsed = Date.now() - start
     if (verdict.ready) {
       if (opts.shot && !opts.isServer && signals.port) {
@@ -681,6 +788,9 @@ export async function waitUntilReady(
 
     // Gone for good: it either died mid-boot or never started at all.
     if (misses >= strikes && (everRan || elapsed >= launchMs)) {
+      const launchDiag = !everRan
+        ? await launcher.diagnoseLaunchFailure?.(since, { final: true }).catch(() => null) ?? null
+        : null
       return {
         ready  : false,
         running: false,
@@ -688,7 +798,7 @@ export async function waitUntilReady(
         reason : everRan
           ? 'the game process died while loading'
           : `no game process appeared within ${Math.round(launchMs / 1000)}s of waiting`,
-        diagnostics: await deathReport(mcDir, since) ?? undefined,
+        diagnostics: [launchDiag, await deathReport(mcDir, since)].filter(Boolean).join('\n') || undefined,
       }
     }
     if (elapsed >= opts.timeoutMs) {
@@ -723,15 +833,10 @@ async function findNewestCrashReport(mcDir: string, afterTs: number): Promise<st
   }
 }
 
-/**
- * Last FATAL entry of `debug.log` — the message line plus the throwable printed
- * under it. A launch can die *without* a crash report (the report builder itself
- * can throw, and pre-`Minecraft.init` failures never reach it), and then this is
- * the only trace of what happened.
- */
-export async function lastFatal(mcDir: string, maxLines = 12): Promise<string | null> {
-  const lines = (await tailText(dbgLogPath(mcDir), 256 * 1024)).split('\n')
-  const at = lines.findLastIndex(l => /\/FATAL\]/.test(l))
+function extractFatalBlock(text: string, maxLines = 12): string | null {
+  const lines = text.split('\n')
+  let at = lines.findLastIndex(l => /\/FATAL\]/.test(l))
+  if (at < 0) at = lines.findLastIndex(l => !FATAL_CLASS_MENTION_RE.test(l) && FATAL_BOOT_LOG_RE.test(l))
   if (at < 0) return null
   const block = [lines[at].trim()]
   for (let i = at + 1; i < lines.length && block.length < maxLines; i++) {
@@ -739,6 +844,56 @@ export async function lastFatal(mcDir: string, maxLines = 12): Promise<string | 
     if (lines[i].trim()) block.push(lines[i].trimEnd())
   }
   return block.join('\n')
+}
+
+async function detectFatalBootLog(
+  mcDir   : string,
+  launchAt: number,
+  dbgTail : string,
+  pattern?: RegExp
+): Promise<{ reason: string, diagnostics: string } | null> {
+  const dbgPath = dbgLogPath(mcDir)
+  let dbgSlice = sliceCurrentAttempt(dbgTail, pattern)
+  if (!hasFatalBootLine(dbgSlice)) {
+    const wide = await tailText(dbgPath, 4 * 1024 * 1024)
+    dbgSlice = sliceCurrentAttempt(wide, pattern)
+  }
+  if (hasFatalBootLine(dbgSlice)) {
+    const block = extractFatalBlock(dbgSlice, 16)
+    return { reason: 'fatal mod-loading error in debug.log', diagnostics: block ?? dbgSlice.match(FATAL_BOOT_LOG_RE)![0] }
+  }
+
+  const latest = latestLogPath(mcDir)
+  const latestMtime = await dbgMtimeMs(latest)
+  if (latestMtime > 0 && (launchAt <= 0 || latestMtime >= launchAt)) {
+    const latestSlice = sliceCurrentAttempt(await tailText(latest, 512 * 1024), pattern)
+    if (hasFatalBootLine(latestSlice)) {
+      const block = extractFatalBlock(latestSlice, 16)
+      return { reason: 'fatal mod-loading error in latest.log', diagnostics: block ?? latestSlice.match(FATAL_BOOT_LOG_RE)![0] }
+    }
+  }
+  return null
+}
+
+/**
+ * Last FATAL entry of `debug.log` (up to 4MB back) or `latest.log` — the message
+ * line plus the throwable printed under it.
+ */
+export async function lastFatal(mcDir: string, maxLines = 12): Promise<string | null> {
+  const dbgPath = dbgLogPath(mcDir)
+  const tail256 = await tailText(dbgPath, 256 * 1024)
+  const hit1 = extractFatalBlock(tail256, maxLines)
+  if (hit1) return hit1
+
+  const size = await sizeOf(dbgPath)
+  if (size > 256 * 1024) {
+    const tail4m = sliceCurrentAttempt(await tailText(dbgPath, 4 * 1024 * 1024))
+    const hit2 = extractFatalBlock(tail4m, maxLines)
+    if (hit2) return hit2
+  }
+
+  const latest = await tailText(latestLogPath(mcDir), 512 * 1024)
+  return extractFatalBlock(sliceCurrentAttempt(latest), maxLines)
 }
 
 /**
@@ -775,31 +930,33 @@ export interface MonitorTick {
 
 export interface MonitorOptions {
   /** Called every tick (~1s). Return `'stop'` to end monitoring early. */
-  onTick?      : (tick: MonitorTick) => 'stop' | void | Promise<'stop' | void>
+  onTick?       : (tick: MonitorTick) => 'stop' | void | Promise<'stop' | void>
   /**
    * Heartbeat (~every few s) so a long boot shows progress instead of silence.
    * `stalledMs` is how long `debug.log` has gone unwritten — without it a frozen
    * launch prints the same line as a healthy one, only with a bigger clock.
    */
-  onProgress?  : (info: { elapsed: number, lastLine: string, stalledMs: number }) => void
+  onProgress?   : (info: { elapsed: number, lastLine: string, stalledMs: number, activity?: string }) => void
   /** Layer 1: pack "fully ready" line — matching it ends monitoring immediately. */
-  readyPattern?: RegExp
+  readyPattern? : RegExp
   /** Layer 2: pack port that starts accepting connections once ready. */
-  readyPort?   : number
+  readyPort?    : number
   /** Layer 3: universal fallback — "loaded" if the log is quiet this long after FML. */
-  quietMs?     : number
-  maxMs?       : number
-  launchMs?    : number
+  quietMs?      : number
+  maxMs?        : number
+  launchMs?     : number
   /** Invoked right before launcher.launch() with the pre-launch epoch timestamp. */
-  onLaunched?  : (launchTs: number) => void | Promise<void>
+  onLaunched?   : (launchTs: number) => void | Promise<void>
   /** Options forwarded to `launcher.launch(opts)`. */
-  launchOpts?  : LaunchOptions
+  launchOpts?   : LaunchOptions
   /** Return `idle` at the main menu (only when `--menu` is explicitly set). */
-  menuOnly?    : boolean
+  menuOnly?     : boolean
   /** True when monitoring a dedicated server rather than the client. */
-  isServer?    : boolean
+  isServer?     : boolean
+  /** Boot-activity probe override (tests, or a pack-specific sampler). */
+  activityProbe?: ActivityProbe
   /** Diagnostic sink (stderr). */
-  log?         : (msg: string) => void
+  log?          : (msg: string) => void
 }
 
 const PROGRESS_MS = 5000
@@ -822,17 +979,20 @@ export async function restartAndMonitor(
   const log = opts.log ?? (() => {})
 
   const dbg = dbgLogPath(mcDir)
+  const latest = latestLogPath(mcDir)
   const ct = ctLogPath(mcDir)
+  const activityProbe = opts.activityProbe ?? (!opts.isServer ? createActivityMonitor(mcDir) : undefined)
 
   const initialDbg = await sizeOf(dbg)
+  const initialLatest = await sizeOf(latest)
   const initialCt = await sizeOf(ct)
 
   const existing = await launcher.getPid()
   if (existing) {
     await launcher.kill(existing)
     log(`killed existing ${launcher.name} PID ${existing}`)
+    await sleep(1500) // let the OS release file handles before relaunch
   }
-  await sleep(3000) // let the OS release file handles before relaunch
 
   const launchTs = Date.now()
   await opts.onLaunched?.(launchTs)
@@ -840,6 +1000,7 @@ export async function restartAndMonitor(
   log(`launched via ${launcher.name}: ${await describeLauncher(launcher)}`)
 
   const debugTail = createTail(initialDbg)
+  const latestTail = createTail(initialLatest)
   const ctTail = createTail(initialCt)
   const debugLog: string[] = []
   const craftTweakerLog: string[] = []
@@ -849,7 +1010,10 @@ export async function restartAndMonitor(
   let lastHealth = launchTs
   let lastProgress = launchTs
   let lastPortProbe = 0
+  let lastLaunchDiagAt = 0
   let fmlAt = 0 // when FML finished loading mods (0 = not yet)
+  let fatalLogAt = 0 // when FATAL_BOOT_LOG_RE was seen in boot logs
+  let lastActivityReason: string | undefined
   let portAt = 0 // when the ready port first accepted connections (0 = not yet)
   let worldJoinedSeen = false
   let missingModsSeen = false // this boot's world needs mods the set lacks
@@ -873,6 +1037,7 @@ export async function restartAndMonitor(
     if (newDebug.length) {
       debugLog.push(...newDebug)
       lastChange = now
+      lastActivityReason = undefined
       const text = newDebug.join('\n')
       // Layer 1: pack-declared ready line is authoritative (e.g. a world-join),
       // and in-world log spam never goes "quiet" so the fallbacks can't fire.
@@ -880,6 +1045,9 @@ export async function restartAndMonitor(
         missingModsSeen = true
         const hits = newDebug.filter(l => MISSING_MODS_RE.test(l))
         missingLine = hits[hits.length - 1]
+      }
+      if (!fmlAt && !fatalLogAt && hasFatalBootLine(text)) {
+        fatalLogAt = now
       }
       if (readyPattern && readyPattern.test(text)) {
         worldJoinedSeen = true
@@ -890,6 +1058,10 @@ export async function restartAndMonitor(
         }
       }
       if (!fmlAt && FML_LOADED.test(text)) fmlAt = now
+    }
+    const newLatest = await readNewLines(latest, latestTail)
+    if (newLatest.length && !fmlAt && !fatalLogAt && hasFatalBootLine(newLatest.join('\n'))) {
+      fatalLogAt = now
     }
     const newCt = await readNewLines(ct, ctTail)
     if (newCt.length) craftTweakerLog.push(...newCt)
@@ -902,7 +1074,12 @@ export async function restartAndMonitor(
 
     if (opts.onProgress && now - lastProgress >= PROGRESS_MS) {
       lastProgress = now
-      opts.onProgress({ elapsed: now - launchTs, lastLine: lastLine(), stalledMs: now - lastChange })
+      opts.onProgress({
+        elapsed  : now - launchTs,
+        lastLine : lastLine(),
+        stalledMs: now - lastChange,
+        activity : lastActivityReason,
+      })
     }
 
     if (opts.onTick) {
@@ -911,6 +1088,28 @@ export async function restartAndMonitor(
     }
 
     if (crashed) return { outcome: 'crash', pid: pid ?? undefined, crashSummary }
+
+    if (fatalLogAt && !fmlAt && now - fatalLogAt >= 2000) {
+      return {
+        outcome     : 'stalled',
+        pid         : await resolvePid(),
+        lastLine    : 'fatal mod-loading error in boot log',
+        crashSummary: await lastFatal(mcDir, 16) ?? undefined,
+      }
+    }
+
+    if (activityProbe && !fmlAt && pid && now - lastChange >= STALL_MS) {
+      const act = await activityProbe(pid, now - lastChange)
+      if (act && (act.kind === 'wedged' || act.kind === 'halted')) {
+        return {
+          outcome     : 'stalled',
+          pid         : await resolvePid(),
+          lastLine    : act.reason,
+          crashSummary: act.detail ?? (await lastFatal(mcDir, 16) ?? undefined),
+        }
+      }
+      if (act?.kind === 'active') lastActivityReason = act.reason
+    }
 
     // Layer 2: poll e2ee-agent telemetry on a client port even before FML_LOADED (so
     // early GuiInitErrorScreen / GuiErrorScreen fast-fail without waiting), or once
@@ -924,7 +1123,12 @@ export async function restartAndMonitor(
           autoJoining = st.autoJoin === 'pending' || st.autoJoin === 'joining' || LOADING_SCREENS.has(st.screen) || (!st.inWorld && st.screen === 'none')
           const ev = evaluateAgentTelemetry(st, { menuOnly: opts.menuOnly, hasPattern: Boolean(readyPattern) })
           if (ev.stalled) {
-            return { outcome: 'stalled', pid: await resolvePid(), lastLine: ev.reason }
+            return {
+              outcome     : 'stalled',
+              pid         : await resolvePid(),
+              lastLine    : ev.reason,
+              crashSummary: FATAL_SCREEN_RE.test(st.screen) ? await deathReport(mcDir, launchTs) ?? undefined : undefined,
+            }
           }
           if (ev.ready) {
             return { outcome: 'idle', reached: st.inWorld ? 'pattern' : 'menu', pid: await resolvePid() }
@@ -975,17 +1179,35 @@ export async function restartAndMonitor(
 
     if (now - lastHealth >= HEALTH_MS) {
       lastHealth = now
-      // Two consecutive misses, because a relauncher legitimately swaps the JVM
-      // mid-boot and the pid is briefly nobody's.
-      if (pid && !await launcher.getPid()) misses++
-      else misses = 0
+      // Follow the PID the launcher reports now. On Cleanroom the first JVM
+      // (`EntryPoint`) sits idle while its child `RelaunchMainWrapper` does the
+      // loading, so keeping the initial PID would feed the activity probe a
+      // process at 0% CPU and report a wedged boot; two consecutive misses,
+      // conversely, because a relauncher legitimately swaps the JVM mid-boot.
+      const livePid = await launcher.getPid()
+      if (livePid) {
+        pid = livePid
+        misses = 0
+      }
+      else if (pid) {
+        misses++
+      }
       if (misses >= 2) {
         return { outcome: 'exit', pid: pid ?? undefined, lastLine: lastLine(), crashSummary: await lastFatal(mcDir) ?? undefined }
       }
     }
 
+    if (!pid && now - launchTs >= 5_000 && now - lastLaunchDiagAt >= 5_000) {
+      lastLaunchDiagAt = now
+      const launchDiag = await launcher.diagnoseLaunchFailure?.(launchTs).catch(() => null) ?? null
+      if (launchDiag) {
+        return { outcome: 'exit', lastLine: 'launcher failed to spawn JVM', crashSummary: launchDiag }
+      }
+    }
+
     if (!pid && now - launchTs >= launchMs) {
-      return { outcome: 'exit', lastLine: lastLine() }
+      const launchDiag = await launcher.diagnoseLaunchFailure?.(launchTs, { final: true }).catch(() => null) ?? null
+      return { outcome: 'exit', lastLine: lastLine(), crashSummary: launchDiag ?? undefined }
     }
     if (now - launchTs >= maxMs) {
       return { outcome: 'timeout', pid: pid ?? undefined, lastLine: lastLine() }

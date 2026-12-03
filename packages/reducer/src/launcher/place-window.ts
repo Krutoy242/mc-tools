@@ -1,8 +1,19 @@
 import process from 'node:process'
 import { execa } from 'execa'
+import { normalize } from 'pathe'
 
 export interface ScreenRect { x: number, y: number, w: number, h: number }
-export interface WinRect extends ScreenRect { hwnd: number, pid: number, ppid?: number }
+export interface WinRect extends ScreenRect { hwnd: number, pid: number, ppid?: number, cmd?: string }
+
+/** SWP_NOSIZE (0x0001) | SWP_NOZORDER (0x0004) | SWP_NOACTIVATE (0x0010). */
+export const SET_WINDOW_POS_FLAGS = 0x0001 | 0x0004 | 0x0010
+
+const HELPER_CMD_RE = /crash_assistant|crashassistant|mctools\.reducer\.server/i
+
+function pathKey(p: string): string {
+  const s = normalize(p).replace(/\\/g, '/').replace(/^\/\/\?\//, '').replace(/\/+$/, '')
+  return process.platform === 'win32' ? s.toLowerCase() : s
+}
 
 /** The screen whose top edge is highest (smallest y). Null when empty. */
 export function tallestTop(screens: ScreenRect[]): ScreenRect | null {
@@ -20,13 +31,28 @@ export function topRightCorner(screen: ScreenRect, winW: number, winH: number): 
 }
 
 /**
- * Pick which window to move: the one with `pid` when given (the just-launched
- * game — never a stranger javaw), else the largest. Null when no match.
+ * Pick which window to move: the one with `pid` (or child `ppid`) when given,
+ * falling back to `mcDir` command-line match or the largest non-helper window.
  */
-export function pickWindow(wins: WinRect[], pid?: number): WinRect | null {
-  if (!wins.length) return null
-  if (pid !== undefined) return wins.find(w => w.pid === pid) ?? wins.find(w => w.ppid === pid) ?? null
-  return wins.reduce((a, b) => b.w * b.h > a.w * a.h ? b : a)
+export function pickWindow(wins: WinRect[], pid?: number, mcDir?: string): WinRect | null {
+  const eligible = wins.filter(w => !w.cmd || !HELPER_CMD_RE.test(w.cmd))
+  if (!eligible.length) return null
+  if (pid !== undefined) {
+    const byPid = eligible.find(w => w.pid === pid) ?? eligible.find(w => w.ppid === pid)
+    if (byPid) return byPid
+    if (mcDir) {
+      const key = pathKey(mcDir)
+      const byDir = eligible.find(w => w.cmd && pathKey(w.cmd).includes(key))
+      if (byDir) return byDir
+    }
+    return null
+  }
+  if (mcDir) {
+    const key = pathKey(mcDir)
+    const byDir = eligible.find(w => w.cmd && pathKey(w.cmd).includes(key))
+    if (byDir) return byDir
+  }
+  return eligible.reduce((a, b) => b.w * b.h > a.w * a.h ? b : a)
 }
 
 const PS_PREAMBLE = `
@@ -45,14 +71,20 @@ $screens = [System.Windows.Forms.Screen]::AllScreens | ForEach-Object {
   $b = $_.Bounds
   [pscustomobject]@{ x=$b.X; y=$b.Y; w=$b.Width; h=$b.Height }
 }
-$ppids = @{}
-Get-CimInstance Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'" -ErrorAction SilentlyContinue | ForEach-Object { $ppids[[int]$_.ProcessId] = [int]$_.ParentProcessId }
+$procs = @{}
+Get-CimInstance Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
+  $procs[[int]$_.ProcessId] = @{ ppid=[int]$_.ParentProcessId; cmd=$_.CommandLine }
+}
 $wins = Get-Process javaw,java -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object {
   $r = New-Object "Win32.Native+RECT"
   $ok = [Win32.Native]::GetWindowRect($_.MainWindowHandle, [ref]$r)
   if ($ok) {
-    $pp = if ($ppids.ContainsKey([int]$_.Id)) { $ppids[[int]$_.Id] } else { 0 }
-    [pscustomobject]@{ hwnd=[int64]$_.MainWindowHandle; pid=$_.Id; ppid=$pp; x=$r.L; y=$r.T; w=$r.R-$r.L; h=$r.B-$r.T }
+    $info = $procs[[int]$_.Id]
+    $pp = if ($info) { $info.ppid } else { 0 }
+    $cmd = if ($info) { [string]$info.cmd } else { '' }
+    if ($cmd -notmatch 'crash_assistant|crashassistant|mctools\\.reducer\\.server') {
+      [pscustomobject]@{ hwnd=[int64]$_.MainWindowHandle; pid=$_.Id; ppid=$pp; cmd=$cmd; x=$r.L; y=$r.T; w=$r.R-$r.L; h=$r.B-$r.T }
+    }
   }
 }
 [pscustomobject]@{ screens=@($screens); wins=@($wins) } | ConvertTo-Json -Compress -Depth 4
@@ -79,13 +111,13 @@ export interface PlaceOptions {
   waitMs?: number
   /** PID of the just-launched game. Aborts early if it dies; selects its window. */
   pid?   : number
+  /** Instance game dir used as fallback attribution when PID changes mid-relaunch. */
+  mcDir? : string
 }
 
 /**
- * Move the game window to the top-right corner of the tallest monitor
- * (highest top edge). Non-Windows: throws. Resolves with the verified final
- * placement (rect re-read after SetWindowPos). Waits up to `waitMs` for the
- * window to appear; aborts early when `pid` dies.
+ * Move the game window to the top-right corner of the tallest monitor without
+ * stealing focus (`SWP_NOACTIVATE`). Waits up to `waitMs` for the window.
  */
 export async function placeGameWindow(opts: PlaceOptions = {}): Promise<PlacedWindow> {
   if (process.platform !== 'win32') throw new Error('place-window is Windows-only')
@@ -94,22 +126,22 @@ export async function placeGameWindow(opts: PlaceOptions = {}): Promise<PlacedWi
   for (;;) {
     const snap = JSON.parse(await ps(PS_PROBE, 15_000)) as { screens: ScreenRect[], wins: WinRect[] }
     const screen = tallestTop(snap.screens ?? [])
-    const win = pickWindow(snap.wins ?? [], opts.pid)
+    const win = pickWindow(snap.wins ?? [], opts.pid, opts.mcDir)
     if (screen && win && win.w > 0) {
       const { x, y } = topRightCorner(screen, win.w, win.h)
       const moved = Boolean(JSON.parse(await ps(
-        `$ok = [Win32.Native]::SetWindowPos([IntPtr]${win.hwnd}, [IntPtr]0, ${x}, ${y}, 0, 0, (0x0001 -bor 0x0004)); if ($ok) { 'true' } else { 'false' }`,
+        `$ok = [Win32.Native]::SetWindowPos([IntPtr]${win.hwnd}, [IntPtr]0, ${x}, ${y}, 0, 0, ${SET_WINDOW_POS_FLAGS}); if ($ok) { 'true' } else { 'false' }`,
         15_000
       )) as unknown)
       if (!moved) throw new Error('SetWindowPos refused the move')
       const check = JSON.parse(await ps(PS_PROBE, 15_000)) as { wins: WinRect[] }
-      const actual = pickWindow(check.wins ?? [], opts.pid ?? win.pid)
+      const actual = pickWindow(check.wins ?? [], opts.pid ?? win.pid, opts.mcDir)
       if (!actual || actual.x !== x || actual.y !== y) {
         throw new Error(`window did not land at ${x},${y} (got ${actual ? `${actual.x},${actual.y}` : 'no window'})`)
       }
       return { x: actual.x, y: actual.y, w: actual.w, h: actual.h, screen }
     }
-    if (opts.pid !== undefined && !await processAlive(opts.pid)) {
+    if (opts.pid !== undefined && !opts.mcDir && !await processAlive(opts.pid)) {
       throw new Error(`game process ${opts.pid} died while waiting for its window`)
     }
     if (Date.now() >= deadline) {

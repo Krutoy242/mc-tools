@@ -5,22 +5,32 @@ import kill from 'tree-kill'
 const sleep = async (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 export interface ProcInfo {
-  pid: number
-  cmd: string
+  pid  : number
+  ppid?: number
+  cmd  : string
+}
+
+/** Build a CIM `Win32_Process` `-Filter` expression for one or more executable names. */
+export function buildCimProcessFilter(exeNames: string | string[]): string {
+  const list = Array.isArray(exeNames) ? exeNames : [exeNames]
+  return list.map(n => `Name='${n.replace(/'/g, '')}'`).join(' OR ')
 }
 
 /**
- * List running processes whose executable name matches `exeName`
- * (e.g. `javaw.exe`). Uses CIM on Windows and `ps` elsewhere — no `find-process`
- * dependency. Command lines come back so callers can disambiguate by cwd/args.
+ * List running processes whose executable name(s) match `exeNames`
+ * (e.g. `['javaw.exe', 'java.exe']`). Batches into a single CIM/ps invocation so
+ * callers never spawn redundant shells.
  */
-export async function listProcesses(exeName: string): Promise<ProcInfo[]> {
+export async function listProcesses(exeNames: string | string[]): Promise<ProcInfo[]> {
+  const names = Array.isArray(exeNames) ? exeNames : [exeNames]
+  if (!names.length) return []
   if (process.platform === 'win32') {
     try {
+      const filter = buildCimProcessFilter(names)
       const { stdout } = await execa('powershell', [
         '-NoProfile',
         '-Command',
-        `Get-CimInstance Win32_Process -Filter "Name='${exeName.replace(/'/g, '')}'" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress`,
+        `Get-CimInstance Win32_Process -Filter "${filter}" | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress`,
       ], { timeout: 30_000 })
       return parseCimJson(stdout)
     }
@@ -29,19 +39,23 @@ export async function listProcesses(exeName: string): Promise<ProcInfo[]> {
     }
   }
   try {
-    const { stdout } = await execa('ps', ['-eo', 'pid=,args='])
+    const { stdout } = await execa('ps', ['-eo', 'pid=,ppid=,args='])
     const out: ProcInfo[] = []
-    const bare = exeName.replace(/\.exe$/, '')
+    const bare = names.map(n => n.replace(/\.exe$/i, ''))
     for (const line of stdout.split('\n')) {
-      // Split on the first whitespace run manually — avoids a backtracking-prone
-      // `^(\d+)\s+(.*)$` regex on untrusted, arbitrarily long command lines.
       const t = line.trim()
-      const sp = t.search(/\s/)
-      if (sp < 0) continue
-      const pid = Number(t.slice(0, sp))
+      const sp1 = t.search(/\s/)
+      if (sp1 < 0) continue
+      const pid = Number(t.slice(0, sp1))
       if (!Number.isInteger(pid)) continue
-      const cmd = t.slice(sp + 1).trim()
-      if (cmd.includes(exeName) || cmd.includes(bare)) out.push({ pid, cmd })
+      const rest = t.slice(sp1 + 1).trimStart()
+      const sp2 = rest.search(/\s/)
+      if (sp2 < 0) continue
+      const ppid = Number(rest.slice(0, sp2))
+      const cmd = rest.slice(sp2 + 1).trim()
+      if (names.some(n => cmd.includes(n)) || bare.some(b => cmd.includes(b))) {
+        out.push({ pid, ...Number.isInteger(ppid) ? { ppid } : {}, cmd })
+      }
     }
     return out
   }
@@ -50,7 +64,7 @@ export async function listProcesses(exeName: string): Promise<ProcInfo[]> {
   }
 }
 
-function parseCimJson(stdout: string): ProcInfo[] {
+export function parseCimJson(stdout: string): ProcInfo[] {
   const trimmed = stdout.trim()
   if (!trimmed) return []
   let parsed: unknown
@@ -62,9 +76,13 @@ function parseCimJson(stdout: string): ProcInfo[] {
   }
   const arr = Array.isArray(parsed) ? parsed : [parsed]
   const out: ProcInfo[] = []
-  for (const o of arr as { ProcessId?: number, CommandLine?: string | null }[]) {
+  for (const o of arr as { ProcessId?: number, ParentProcessId?: number, CommandLine?: string | null }[]) {
     if (typeof o?.ProcessId === 'number') {
-      out.push({ pid: o.ProcessId, cmd: o.CommandLine ?? '' })
+      out.push({
+        pid: o.ProcessId,
+        ...typeof o.ParentProcessId === 'number' ? { ppid: o.ParentProcessId } : {},
+        cmd: o.CommandLine ?? '',
+      })
     }
   }
   return out
@@ -86,21 +104,27 @@ export async function forceKillTree(pid: number): Promise<void> {
 }
 
 /**
- * Stop a process gracefully (close its main window on Windows so the game saves)
- * then force-kill the tree if it lingers.
+ * Stop a process gracefully when it actually owns a main window on Windows
+ * (so Minecraft can flush world saves), then force-kill the tree if it lingers
+ * or has no window to close.
  */
 export async function killProcess(pid: number): Promise<void> {
+  if (!running(pid)) return
+  let gracefulRequested = false
   if (process.platform === 'win32') {
     try {
-      await execa('powershell', [
+      const { stdout } = await execa('powershell', [
         '-NoProfile',
         '-Command',
-        `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { [void]$p.CloseMainWindow() }`,
-      ], { timeout: 30_000 })
+        `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p -and $p.MainWindowHandle -ne 0 -and $p.CloseMainWindow()) { 'graceful' }`,
+      ], { timeout: 10_000 })
+      gracefulRequested = stdout.includes('graceful')
     }
     catch { /* fall through to force kill */ }
   }
-  for (let waited = 0; waited < 10_000 && running(pid); waited += 500) await sleep(500)
+  if (gracefulRequested) {
+    for (let waited = 0; waited < 5_000 && running(pid); waited += 250) await sleep(250)
+  }
   if (!running(pid)) return
 
   await forceKillTree(pid)
