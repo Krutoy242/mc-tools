@@ -128,6 +128,20 @@ function seedGameDir(packDir: string, gameDir: string, cfg: ServerConfig): void 
       consola.info('wrote server.properties.')
     }
   }
+  else {
+    // The file is written once and then owned by the server, so a config change
+    // afterwards silently does nothing — say so instead of booting a world that
+    // does not match `server.properties:` in reducer.config.yml.
+    const current = readFileSync(join(gameDir, 'server.properties'), 'utf8')
+    const drift = Object.entries(cfg.properties)
+      .filter(([key, want]) => {
+        const line = current.split(/\r?\n/).find(l => l.split('=')[0] === key)
+        return line !== undefined && line !== `${key}=${want}`
+      })
+    if (drift.length) {
+      consola.warn(`server.properties keeps its own values for: ${drift.map(([k, v]) => `${k} (wanted ${v})`).join(', ')} — it is written once, edit the file to change it.`)
+    }
+  }
 
   const player = cfg.op ?? packPlayerName(packDir)
   if (player && writeIfMissing(join(gameDir, 'ops.json'), `${JSON.stringify([{
