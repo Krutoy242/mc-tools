@@ -1,5 +1,6 @@
 import type { ProcInfo } from './process.js'
 import type { Launcher, LaunchOptions } from './types.js'
+import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import { constants as fsConstants } from 'node:fs'
 import fs from 'node:fs/promises'
@@ -11,7 +12,8 @@ import { forceKillTree, killProcess, listProcesses, running } from './process.js
 const IS_WIN = process.platform === 'win32'
 
 /** Canonical, comparable form of a path (case-insensitive on Windows). */
-function pathKey(p: string): string {
+function pathKey(p?: string): string {
+  if (!p) return ''
   let s = normalize(p)
     .replace(/\\/g, '/')
     .replace(/^\/\/\?\//, '')
@@ -309,7 +311,8 @@ export function selectInstancePids(
       continue // belongs to another instance
     }
     const cmd = cmdKey(proc.cmd)
-    if (cmd.includes(dirKey) || cmd.includes(mcKey)) owned.push(proc)
+    // An empty key would match every command line, i.e. claim another instance's JVM.
+    if ((dirKey && cmd.includes(dirKey)) || (mcKey && cmd.includes(mcKey))) owned.push(proc)
     else unattributed.push(proc)
   }
 
@@ -348,6 +351,25 @@ export function selectInstancePids(
 /** Order owned PIDs (RelaunchMainWrapper first) before the fallback gamePid so graceful close targets the game window. */
 export function orderKillPids(gamePid: number, owned: number[]): number[] {
   return [...new Set([...owned, gamePid])]
+}
+
+/**
+ * Every process this kill round must stop: the instance's own JVMs, the PID the
+ * caller named, and any child of a PID already killed — a wrapper JVM spawned
+ * between the CIM snapshot and the kill is orphaned by it, so parentage is gone
+ * by the next round and only the previous round's set can attribute it.
+ */
+export function collectKillTargets(
+  allProcs: ProcInfo[],
+  inst: { roots: string[], id: string, dir: string, mcDir: string },
+  opts: { gamePid: number, killed: Set<number> }
+): number[] {
+  const owned = selectInstancePids(allProcs, inst)
+  const orphaned = allProcs
+    .filter(p => p.ppid !== undefined && opts.killed.has(p.ppid))
+    .map(p => p.pid)
+  return [...new Set([...orderKillPids(opts.gamePid, owned), ...orphaned])]
+    .filter(p => !opts.killed.has(p))
 }
 
 /** Find helper/watchdog PIDs (CrashAssistant etc.) tied to `gamePids` by jar path OR ppid. */
@@ -418,9 +440,37 @@ export function diagnosePrismLogText(text: string): string | null {
   return [...new Set(bad)].slice(-6).join('\n')
 }
 
+/**
+ * Read `filePath` from byte `start` to EOF. Used to look only at what the
+ * launcher wrote *after* this launch began: the log is shared with earlier runs
+ * (including the one this process just killed), so its tail is not evidence.
+ */
+async function readFrom(filePath: string, start: number): Promise<string> {
+  try {
+    const size = (await fs.stat(filePath)).size
+    const from = Math.max(0, Math.min(start, size))
+    const len = size - from
+    if (len <= 0) return ''
+    const buffer = Buffer.alloc(len)
+    const fd = await fs.open(filePath, 'r')
+    try {
+      await fd.read(buffer, 0, len, from)
+    }
+    finally {
+      await fd.close()
+    }
+    return buffer.toString('utf8')
+  }
+  catch {
+    return ''
+  }
+}
+
 export class PrismLauncher implements Launcher {
   readonly name = 'prismlauncher'
-  private instance?: ResolvedInstance
+  private instance? : ResolvedInstance
+  /** `PrismLauncher-0.log` and the byte offset at which the current launch started. */
+  private launchLog?: { path: string, offset: number }
 
   constructor(private readonly mcDir: string) {}
 
@@ -474,11 +524,26 @@ export class PrismLauncher implements Launcher {
     return pids[0] ?? null
   }
 
+  /**
+   * Record where `PrismLauncher-0.log` currently ends, so a later failure check
+   * reads only what *this* attempt appends. Must run before the launcher process
+   * is spawned; `launch()` calls it itself.
+   */
+  async markLaunchStart(): Promise<void> {
+    const inst = await this.resolveInstance()
+    const path = join(inst.dataDir, 'logs', 'PrismLauncher-0.log')
+    this.launchLog = { path, offset: await fs.stat(path).then(s => s.size).catch(() => 0) }
+  }
+
   async launch(opts: LaunchOptions = {}): Promise<void> {
     const inst = await this.resolveInstance()
     const { id: instanceId } = inst
     const desc = resolveWorldLaunchDescriptor(opts)
     await writeWorldDescriptor(this.mcDir, desc)
+    // Snapshot where this attempt starts. Prism's log is append-only across runs,
+    // so a `killed ...` / `exit code 1` line written seconds before this spawn
+    // belongs to the previous JVM and must never be read as this launch failing.
+    await this.markLaunchStart()
     const isSsh = process.env.SSH_CLIENT || process.env.SSH_CONNECTION || process.env.SSH_TTY
     if (isSsh) {
       const taskName = `PrismLaunch_${Date.now()}`
@@ -505,20 +570,34 @@ export class PrismLauncher implements Launcher {
 
   async kill(gamePid: number): Promise<void> {
     const inst = await this.resolveInstance()
-    const list = await listProcesses(['javaw.exe', 'java.exe'])
-    const owned = selectInstancePids(list, {
-      roots: inst.roots,
-      id   : inst.id,
-      dir  : inst.dir,
-      mcDir: this.mcDir,
-    })
-    const pids = orderKillPids(gamePid, owned)
-    await killProcess(pids[0])
-    for (const p of pids) {
-      if (running(p)) await forceKillTree(p)
-    }
-    for (const helper of findRelatedHelperPids(list, pids)) {
-      if (running(helper)) await forceKillTree(helper)
+    // A relauncher wrapper can spawn *after* the first snapshot (`EntryPoint` →
+    // `RelaunchMainWrapper`), and killing its parent leaves it loading a whole pack
+    // with nothing left to stop it. Keep re-listing: whoever is still standing is
+    // either a fresh instance JVM or a child of one already killed in this round.
+    const killed = new Set<number>()
+    for (let round = 0; round < 3; round++) {
+      const list = await listProcesses(['javaw.exe', 'java.exe'])
+      const targets = collectKillTargets(list, {
+        roots: inst.roots,
+        id   : inst.id,
+        dir  : inst.dir,
+        mcDir: this.mcDir,
+      }, { gamePid, killed })
+      const alive = targets.filter(p => running(p))
+      if (!alive.length) break
+      for (const [i, pid] of alive.entries()) {
+        // The first target gets a graceful window-close so Minecraft can flush saves.
+        if (i === 0) await killProcess(pid)
+        else await forceKillTree(pid)
+        killed.add(pid)
+      }
+      for (const helper of findRelatedHelperPids(list, alive)) {
+        if (running(helper)) {
+          await forceKillTree(helper)
+          killed.add(helper)
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 500))
     }
   }
 
@@ -535,11 +614,15 @@ export class PrismLauncher implements Launcher {
         if (lockExists) parts.push(`PrismLauncher instance lock present: ${lockPath}`)
       }
 
-      const logPath = join(inst.dataDir, 'logs', 'PrismLauncher-0.log')
+      const logPath = this.launchLog?.path ?? join(inst.dataDir, 'logs', 'PrismLauncher-0.log')
       const st = await fs.stat(logPath).catch(() => null)
       if (st && st.mtimeMs >= sinceTs - 10_000) {
-        const text = await fs.readFile(logPath, 'utf8').catch(() => '')
-        const slice = text.length > 128 * 1024 ? text.slice(-128 * 1024) : text
+        // Only bytes appended since `launch()` are this attempt's output; fall back
+        // to the tail when the file was never snapshotted (e.g. a manual launch).
+        const offset = this.launchLog && this.launchLog.path === logPath && st.size >= this.launchLog.offset
+          ? this.launchLog.offset
+          : Math.max(0, st.size - 128 * 1024)
+        const slice = await readFrom(logPath, offset)
         const logDiag = diagnosePrismLogText(slice)
         if (logDiag) parts.push(`PrismLauncher-0.log:\n${logDiag}`)
       }

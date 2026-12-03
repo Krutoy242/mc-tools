@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'pathe'
 import { describe, expect, it } from 'vitest'
-import { diagnosePrismLogText, findRelatedHelperPids, formatSchtasksLaunchCmd, orderKillPids, selectInstancePids } from '../src/launcher/prism.js'
+import { collectKillTargets, diagnosePrismLogText, findRelatedHelperPids, formatSchtasksLaunchCmd, orderKillPids, selectInstancePids } from '../src/launcher/prism.js'
 import { buildCimProcessFilter, parseCimJson } from '../src/launcher/process.js'
 
 describe('process & PrismLauncher attribution helpers', () => {
@@ -115,7 +115,55 @@ describe('process & PrismLauncher attribution helpers', () => {
     }
   }, 15_000)
 
+  it('ignores the previous JVM exit line that the reducer itself just caused', async () => {
+    const { PrismLauncher } = await import('../src/launcher/prism.js')
+    const { appendFileSync } = await import('node:fs')
+    const tmp = mkdtempSync(join(tmpdir(), 'prism-offset-'))
+    const dataDir = join(tmp, 'data')
+    const instDir = join(dataDir, 'instances', 'E2EE')
+    const mcDir = join(instDir, '.minecraft')
+    const logPath = join(dataDir, 'logs', 'PrismLauncher-0.log')
+    mkdirSync(join(dataDir, 'logs'), { recursive: true })
+    mkdirSync(mcDir, { recursive: true })
+    writeFileSync(join(dataDir, 'prismlauncher.cfg'), 'InstanceDir=instances\n')
+    // The boot the reducer just killed: Prism logged its exit a second ago, so the
+    // file mtime is fresh even though the *next* launch has not started yet.
+    writeFileSync(logPath, [
+      ' 10.000 D Launching instance: E2EE',
+      ' 11.000 D Process exited with exit code 1',
+      '',
+    ].join('\n'))
+    const prevEnv = process.env.PRISMLAUNCHER_DATA_DIR
+    process.env.PRISMLAUNCHER_DATA_DIR = dataDir
+    try {
+      const launcher = new PrismLauncher(mcDir)
+      await launcher.markLaunchStart()
+      expect(await launcher.diagnoseLaunchFailure(Date.now())).toBeNull()
+
+      // A failure written after the snapshot is still reported.
+      appendFileSync(logPath, ' 12.000 C Task "Launch" failed: process crashed with exit code 1\n')
+      expect(await launcher.diagnoseLaunchFailure(Date.now())).toContain('exit code 1')
+    }
+    finally {
+      if (prevEnv === undefined) delete process.env.PRISMLAUNCHER_DATA_DIR
+      else process.env.PRISMLAUNCHER_DATA_DIR = prevEnv
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  }, 15_000)
+
   it('orders RelaunchMainWrapper child PIDs before parent EntryPoint gamePid when killing', () => {
     expect(orderKillPids(100, [200, 100])).toEqual([200, 100])
+  })
+
+  it('also targets a wrapper JVM that appeared after the snapshot, via its killed parent', () => {
+    const inst = { roots: ['C:/Prism/instances'], id: 'E2EE', dir: 'C:/Prism/instances/E2EE', mcDir: 'C:/Prism/instances/E2EE/.minecraft' }
+    const procs = [
+      { pid: 21220, ppid: 16988, cmd: 'javaw -cp ... com.cleanroommc.relauncher.wrapper.RelaunchMainWrapper' },
+      { pid: 400, ppid: 1, cmd: 'javaw -cp ... com.cleanroommc.relauncher.EntryPoint' },
+    ]
+    // The EntryPoint (16988) was killed a moment ago; its child carries the load.
+    expect(collectKillTargets(procs, inst, { gamePid: 16988, killed: new Set([16988]) })).toEqual([21220])
+    // Already-killed PIDs are never targeted again.
+    expect(collectKillTargets(procs, inst, { gamePid: 16988, killed: new Set([16988, 21220]) })).toEqual([])
   })
 })
