@@ -63,15 +63,29 @@ const SYNC_FIRST_TIP = 'tip: prefer blocking `reducer restart` unless you have p
 function placeLogPath(): string {
   return join(tmpdir(), 'mctools-place-window.log')
 }
+/**
+ * How to re-invoke this CLI as a detached child. The entry may be TypeScript
+ * (`pnpm reducer` runs `src/cli.ts` through tsx), which plain `node` cannot load
+ * because sources import `./x.js` for files that only exist as `x.ts` — so a `.ts`
+ * entry is spawned with the tsx loader, and a built `dist/*.mjs` entry with plain node.
+ */
+function selfSpawnArgv(extra: string[]): { cmd: string, argv: string[] } {
+  const entry = process.argv[1]
+  const cmd = process.execPath
+  if (/\.(?:ts|tsx|mts|cts)$/i.test(entry)) return { cmd, argv: ['--import', 'tsx/esm', entry, ...extra] }
+  return { cmd, argv: [entry, ...extra] }
+}
+
 function kickPlaceWindow(detached: boolean, pid?: number, mcDir?: string): void {
   if (process.platform !== 'win32') return
   if (detached) {
     import('node:child_process').then(({ spawn }) => {
-      const argv = [process.argv[1], 'place-window']
-      if (pid) argv.push('--pid', String(pid))
-      if (mcDir) argv.push('--mc-dir', mcDir)
+      const extra = ['place-window', '--timeout', String(PLACE_WINDOW_MS)]
+      if (pid) extra.push('--pid', String(pid))
+      if (mcDir) extra.push('--mc-dir', mcDir)
+      const { cmd, argv } = selfSpawnArgv(extra)
       const log = openSync(placeLogPath(), 'a')
-      const child = spawn(process.execPath, argv, {
+      const child = spawn(cmd, argv, {
         detached: true,
         stdio   : ['ignore', log, log],
       })
@@ -96,12 +110,8 @@ function kickPlaceWindow(detached: boolean, pid?: number, mcDir?: string): void 
 function kickPatchCheckRestore(gameDir: string): void {
   import('node:child_process').then(({ spawn }) => {
     const log = openSync(join(tmpdir(), 'mctools-patch-check.log'), 'a')
-    const child = spawn(process.execPath, [
-      process.argv[1],
-      'restore-patch-check',
-      '--cwd',
-      gameDir,
-    ], {
+    const { cmd, argv } = selfSpawnArgv(['restore-patch-check', '--cwd', gameDir])
+    const child = spawn(cmd, argv, {
       detached: true,
       stdio   : ['ignore', log, log],
     })
