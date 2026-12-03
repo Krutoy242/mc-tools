@@ -226,8 +226,28 @@ final class Telemetry {
         return Math.max(0L, (System.nanoTime() - since) / 1_000_000L);
     }
 
+    static boolean isFatalScreen(String screen) {
+        if (screen == null) {
+            return false;
+        }
+        // Same vocabulary as the reducer's FATAL_SCREEN_RE (monitor.ts): fatal
+        // *screens* only. A bare "Error" substring also matched benign GUIs such
+        // as a config-error notification, which must not veto auto-join.
+        return screen.contains("InitError")
+            || screen.contains("MemoryError")
+            || screen.contains("FatalError")
+            || screen.contains("ErrorScreen")
+            || screen.contains("CrashScreen")
+            || screen.contains("CustomModLoadingError")
+            || screen.contains("ModsMissing")
+            || screen.contains("MissingMods")
+            || screen.contains("WrongMinecraftVersion")
+            || screen.contains("DuplicateMods")
+            || screen.contains("SortingException");
+    }
+
     static boolean isPlayerReadyNow(String screen, boolean inWorld, boolean paused, boolean ticking) {
-        if (!inWorld || paused || !ticking) {
+        if (!inWorld || paused || !ticking || isFatalScreen(screen)) {
             return false;
         }
         if ("GuiGameOver".equals(screen)
@@ -705,6 +725,9 @@ final class Telemetry {
     }
 
     static String gameplayState(String screen, boolean inWorld, boolean paused, boolean minimized, boolean ticking) {
+        if (isFatalScreen(screen)) {
+            return "error";
+        }
         if ("GuiConfirmation".equals(screen) || "GuiNotification".equals(screen)) {
             return "modal";
         }

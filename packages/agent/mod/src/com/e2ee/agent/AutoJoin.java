@@ -167,6 +167,18 @@ final class AutoJoin {
             clearPending();
             return;
         }
+        // A fatal screen means mod loading / world creation already failed: joining
+        // a world now would only paint a loading screen over the actual error, and
+        // it is not a retryable menu (GuiMainMenu) state.
+        String screen = Mc.screenNameSafe();
+        if (Telemetry.isFatalScreen(screen)) {
+            LaunchSpec failed = activeSpec;
+            clearPending();
+            state = ST_FAILED;
+            AgentMod.LOG.warn("E2EE-AGENT auto-join skipped: fatal screen " + screen);
+            logTransition("failed", failed != null ? failed.world : null, "fatal screen: " + screen);
+            return;
+        }
         if (System.nanoTime() - armedAtNanos < MENU_DELAY_NANOS) {
             return;
         }
@@ -700,7 +712,8 @@ final class AutoJoin {
             || "GuiCustom".equals(s)
             || "GuiWorldSelection".equals(s)
             || "GuiMultiplayer".equals(s)
-            || "GuiDisconnected".equals(s);
+            || "GuiDisconnected".equals(s)
+            || Telemetry.isFatalScreen(s);
     }
 
     private static boolean worldExists(Object mc, String folder) {
