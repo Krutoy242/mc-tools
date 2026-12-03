@@ -15,6 +15,18 @@ const silentLogger = {
   time : () => () => {},
 }
 
+/**
+ * Wait until `predicate` holds (or 3s pass). The watcher scans asynchronously on a
+ * timer, so a fixed sleep is a bet on how loaded the machine is: the parallel
+ * vitest pool starves the event loop often enough to lose that bet.
+ */
+async function settle(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3000
+  while (!predicate() && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}
+
 /** `n` numbered lines, so a chunk's content pins down which part was read. */
 function lines(from: number, to: number): string {
   return `${Array.from({ length: to - from }, (_, i) => `line ${from + i}`).join('\n')}\n`
@@ -84,7 +96,7 @@ describe('logWatcher', () => {
 
     await appendFile(file, lines(500, 505), 'utf-8')
     recorder.watchers[0].fireChange()
-    await new Promise(resolve => setTimeout(resolve, 60))
+    await settle(() => chunks.length >= 2)
     watcher.dispose()
 
     expect(chunks).toHaveLength(2)
@@ -101,7 +113,7 @@ describe('logWatcher', () => {
 
     await writeFile(file, lines(0, 3), 'utf-8')
     recorder.watchers[0].fireChange()
-    await new Promise(resolve => setTimeout(resolve, 60))
+    await settle(() => chunks.length >= 2)
     watcher.dispose()
 
     expect(chunks[1].isTruncated).toBe(true)
@@ -121,7 +133,7 @@ describe('logWatcher', () => {
     await rm(file)
     await writeFile(file, lines(0, 500), 'utf-8')
     recorder.watchers[0].fireChange()
-    await new Promise(resolve => setTimeout(resolve, 60))
+    await settle(() => chunks.length >= 2)
     watcher.dispose()
 
     expect(chunks[1].isTruncated).toBe(true)
@@ -142,13 +154,13 @@ describe('logWatcher', () => {
     for (const cb of recorder.watchers[0].delete) cb()
     await writeFile(file, '', 'utf-8')
     recorder.watchers[0].fireChange()
-    await new Promise(resolve => setTimeout(resolve, 60))
+    await settle(() => chunks.length >= 1)
 
     expect(chunks).toHaveLength(1)
 
     await writeFile(file, lines(0, 4), 'utf-8')
     recorder.watchers[0].fireChange()
-    await new Promise(resolve => setTimeout(resolve, 60))
+    await settle(() => chunks.length >= 2)
     watcher.dispose()
 
     expect(chunks[1].isTruncated).toBe(true)

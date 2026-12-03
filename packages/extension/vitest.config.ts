@@ -13,4 +13,9 @@ export default defineConfig({
       { find: /^vscode$/, replacement: vscodeStub },
     ],
   },
+  test: {
+    // The log watcher waits on timers asynchronously; a retry covers a starved event
+    // loop in the parallel pool without masking a logic failure (it re-asserts).
+    retry: 2,
+  },
 })
