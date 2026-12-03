@@ -24,6 +24,14 @@ describe('place-window geometry', () => {
       .toEqual({ x: 1920, y: -400 })
   })
 
+  it('window taller than screen clamps to top edge', () => {
+    expect(topRightCorner({ x: 0, y: 0, w: 1920, h: 1080 }, 800, 2000))
+      .toEqual({ x: 1120, y: 0 })
+    // Shorter than the screen: still the top edge, never below the bottom one.
+    expect(topRightCorner({ x: 0, y: 0, w: 1920, h: 1080 }, 800, 600))
+      .toEqual({ x: 1120, y: 0 })
+  })
+
   it('picks the window of the given pid (or child ppid), not the largest', async () => {
     const { pickWindow } = await import('../src/launcher/place-window.ts')
     const wins = [

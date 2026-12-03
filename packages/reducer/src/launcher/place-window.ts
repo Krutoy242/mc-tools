@@ -26,8 +26,11 @@ export function tallestTop(screens: ScreenRect[]): ScreenRect | null {
 
 /** Top-right corner of `screen` for a window of (winW, winH), clamped inside. */
 export function topRightCorner(screen: ScreenRect, winW: number, winH: number): { x: number, y: number } {
-  void winH
-  return { x: Math.max(screen.x, screen.x + screen.w - winW), y: screen.y }
+  const maxY = screen.y + Math.max(0, screen.h - winH)
+  return {
+    x: Math.max(screen.x, screen.x + screen.w - winW),
+    y: Math.min(screen.y, maxY),
+  }
 }
 
 /**
@@ -90,6 +93,9 @@ $wins = Get-Process javaw,java -ErrorAction SilentlyContinue | Where-Object { $_
 [pscustomobject]@{ screens=@($screens); wins=@($wins) } | ConvertTo-Json -Compress -Depth 4
 `
 
+/** Generous: a machine stitching a 442-mod pack can take tens of seconds to answer. */
+const PROBE_TIMEOUT_MS = 30_000
+
 async function ps(script: string, timeoutMs: number): Promise<string> {
   return execa('powershell', ['-NoProfile', '-Command', `${PS_PREAMBLE}\n${script}`], { timeout: timeoutMs })
     .then(r => r.stdout)
@@ -123,25 +129,39 @@ export async function placeGameWindow(opts: PlaceOptions = {}): Promise<PlacedWi
   if (process.platform !== 'win32') throw new Error('place-window is Windows-only')
   const waitMs = opts.waitMs ?? 120_000
   const deadline = Date.now() + waitMs
+  const startedAt = Date.now()
   for (;;) {
-    const snap = JSON.parse(await ps(PS_PROBE, 15_000)) as { screens: ScreenRect[], wins: WinRect[] }
-    const screen = tallestTop(snap.screens ?? [])
-    const win = pickWindow(snap.wins ?? [], opts.pid, opts.mcDir)
+    // A probe that times out is a slow machine, not a reason to give up: the game is
+    // still booting and PowerShell can take longer than the poll interval to answer.
+    // Only the deadline ends the wait.
+    const snap = await ps(PS_PROBE, PROBE_TIMEOUT_MS)
+      .then(t => JSON.parse(t) as { screens: ScreenRect[], wins: WinRect[] })
+      .catch(() => null)
+    const screen = tallestTop(snap?.screens ?? [])
+    const win = pickWindow(snap?.wins ?? [], opts.pid, opts.mcDir)
     if (screen && win && win.w > 0) {
       const { x, y } = topRightCorner(screen, win.w, win.h)
       const moved = Boolean(JSON.parse(await ps(
         `$ok = [Win32.Native]::SetWindowPos([IntPtr]${win.hwnd}, [IntPtr]0, ${x}, ${y}, 0, 0, ${SET_WINDOW_POS_FLAGS}); if ($ok) { 'true' } else { 'false' }`,
-        15_000
+        PROBE_TIMEOUT_MS
       )) as unknown)
       if (!moved) throw new Error('SetWindowPos refused the move')
-      const check = JSON.parse(await ps(PS_PROBE, 15_000)) as { wins: WinRect[] }
+      const check = JSON.parse(await ps(PS_PROBE, PROBE_TIMEOUT_MS)) as { wins: WinRect[] }
       const actual = pickWindow(check.wins ?? [], opts.pid ?? win.pid, opts.mcDir)
       if (!actual || actual.x !== x || actual.y !== y) {
         throw new Error(`window did not land at ${x},${y} (got ${actual ? `${actual.x},${actual.y}` : 'no window'})`)
       }
       return { x: actual.x, y: actual.y, w: actual.w, h: actual.h, screen }
     }
-    if (opts.pid !== undefined && !opts.mcDir && !await processAlive(opts.pid)) {
+    // A relauncher hands the boot to a child JVM whose window is the one to move, so a
+    // dead parent PID alone is not proof the game is gone. Once nothing related to it
+    // is on screen *and* the PID is dead, stop: an instance-attributed placer would
+    // otherwise poll for minutes after a failed boot and race the next placement.
+    // With an instance dir the verdict waits out a relaunch grace period, because the
+    // handoff briefly leaves the named PID dead with the child not yet mapping a window.
+    const hasRelatedWin = (snap?.wins ?? []).some(w => w.pid === opts.pid || w.ppid === opts.pid)
+    const graceMs = opts.mcDir === undefined ? 0 : Math.min(60_000, waitMs)
+    if (opts.pid !== undefined && !hasRelatedWin && Date.now() - startedAt >= graceMs && !await processAlive(opts.pid)) {
       throw new Error(`game process ${opts.pid} died while waiting for its window`)
     }
     if (Date.now() >= deadline) {
