@@ -316,7 +316,9 @@ export async function runAction(input: ActionInput): Promise<number> {
   logPlan(plan, dry)
   for (const f of res.failed) consola.error(`failed: ${f.mod.fileNameNoExt} — ${f.error}`)
 
-  clearSession(target.gameDir)
+  // A half-applied plan keeps its session file: it is the only record of what was
+  // renamed, and `--continue` needs it to finish the job.
+  if (!res.failed.length) clearSession(target.gameDir)
   printRoster(runtime.mods)
   if (drySnapshot) {
     runtime.mods.forEach((m, i) => {
@@ -486,37 +488,55 @@ export async function runRestart(input: RestartInput): Promise<number> {
   // ----- detached restart: verify launcher spawned a JVM, then return -----
   if (input.detach) {
     consola.start(`restarting via ${launcher.name} … (detached)`)
+    // The PID we are about to kill can still be listed for a moment after
+    // `kill()`, so a "found a JVM" check must exclude it explicitly.
+    let priorPid: number | null = null
     if (!mutates) {
       const existing = await launcher.getPid()
       if (existing) {
+        priorPid = existing
         await launcher.kill(existing)
         consola.log(`killed existing ${launcher.name} PID ${existing}`)
         await sleep(1000)
       }
     }
-    if (!target.isServer) {
-      await writeWorldDescriptor(target.gameDir, resolveWorldLaunchDescriptor(launchOpts))
-    }
-    writeEnabledRosterFile(target.gameDir, runtime.mods)
     const launchTs = Date.now()
-    claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart --detach', gamePid: null, launchedAt: launchTs, fresh: true })
-    await launcher.launch(launchOpts)
-
+    let launchedPid: number | null = null
+    let earlyDiag: string | null = null
     const verifyEnv = Number(process.env.REDUCER_DETACH_VERIFY_MS)
     const verifyMs = Number.isFinite(verifyEnv) && verifyEnv > 0 ? verifyEnv : 15_000
-    let launchedPid = await launcher.getPid().catch(() => null)
-    let earlyDiag: string | null = null
-    for (let waited = 0; !launchedPid && waited < verifyMs; waited += 500) {
-      await sleep(500)
-      launchedPid = await launcher.getPid().catch(() => null)
-      if (!launchedPid && waited >= 3000) {
-        earlyDiag = await launcher.diagnoseLaunchFailure?.(launchTs).catch(() => null) ?? null
-        if (earlyDiag) break
+    try {
+      if (!target.isServer) {
+        await writeWorldDescriptor(target.gameDir, resolveWorldLaunchDescriptor(launchOpts))
       }
+      writeEnabledRosterFile(target.gameDir, runtime.mods)
+      claimAgentLease({ gameDir: target.gameDir, isServer: target.isServer, command: 'restart --detach', gamePid: null, launchedAt: launchTs, fresh: true })
+      await launcher.launch(launchOpts)
+
+      const pollNewPid = async () => {
+        const p = await launcher.getPid().catch(() => null)
+        return p && p !== priorPid ? p : null
+      }
+      launchedPid = await pollNewPid()
+      for (let waited = 0; !launchedPid && waited < verifyMs; waited += 500) {
+        await sleep(500)
+        launchedPid = await pollNewPid()
+        if (!launchedPid && waited >= 3000) {
+          earlyDiag = await launcher.diagnoseLaunchFailure?.(launchTs).catch(() => null) ?? null
+          if (earlyDiag) break
+        }
+      }
+    }
+    catch (e) {
+      // The lease and the patch-check flag are already on disk: a launcher that
+      // throws must not leave a "boot in progress" marker behind.
+      clearAgentLeaseIfAllowed({ gameDir: target.gameDir, isServer: target.isServer, force: input.force })
+      if (patch.flipped) await restorePatchCheckFlag(target.gameDir, { dry })
+      throw e
     }
     if (!launchedPid) {
       const diag = earlyDiag ?? (await launcher.diagnoseLaunchFailure?.(launchTs, { final: true }).catch(() => null) ?? null)
-      clearAgentLeaseIfAllowed({ gameDir: target.gameDir, isServer: target.isServer })
+      clearAgentLeaseIfAllowed({ gameDir: target.gameDir, isServer: target.isServer, force: input.force })
       if (patch.flipped) await restorePatchCheckFlag(target.gameDir, { dry })
       appendAutomationLog(target.gameDir, 'restart_launch', { isServer: target.isServer, detach: true, pid: null, failed: true, ...launchOpts })
       consola.error(`launch failed via ${launcher.name}: no JVM appeared within ${Math.round(verifyMs / 1000)}s.`)
@@ -549,7 +569,7 @@ export async function runRestart(input: RestartInput): Promise<number> {
   // A wedged boot used to print the same heartbeat as a healthy one, so it read as
   // progress for as long as the operator was willing to wait. Name the stall instead.
   let hinted = false
-  const result = await restartAndMonitor(target.gameDir, launcher, {
+  const monitor = restartAndMonitor(target.gameDir, launcher, {
     ...signals,
     isServer  : target.isServer,
     launchOpts,
@@ -574,6 +594,17 @@ export async function runRestart(input: RestartInput): Promise<number> {
       }
     },
   })
+  let result: Awaited<ReturnType<typeof restartAndMonitor>>
+  try {
+    result = await monitor
+  }
+  catch (e) {
+    // A monitor that throws (bad launch options, unreadable game dir) must still
+    // release the parallel-agent lease and put the pack's config back.
+    clearAgentLeaseIfAllowed({ gameDir: target.gameDir, isServer: target.isServer, force: input.force })
+    if (patch.flipped) await restorePatchCheckFlag(target.gameDir, { dry })
+    throw e
+  }
   // The monitor ending (idle/crash/exit/timeout) always postdates the check
   // read — the check runs in the FML handler constructor, before mod loading
   // logs anything — so restore now in every outcome. A boot that never

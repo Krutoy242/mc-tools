@@ -69,11 +69,20 @@ describe('phase 5 CLI, query matching, and plan attribution', () => {
 
   it('supports --full --disable, writes logs/reducer-enabled.txt, and outputs --json/--list', async () => {
     const dir = mkPack()
+    let launched = false
     vi.doMock('../src/launcher/index.js', async () => {
       const actual = await vi.importActual<typeof import('../src/launcher/index.js')>('../src/launcher/index.js')
       return {
         ...actual,
-        resolveLauncher: () => ({ name: 'fake', getPid: async () => 555, launch: async () => {}, kill: async () => {} }),
+        resolveLauncher: () => ({
+          name  : 'fake',
+          // The old game (555) is replaced by a new JVM (777) once launch ran.
+          getPid: async () => launched ? 777 : 555,
+          launch: async () => {
+            launched = true
+          },
+          kill: async () => {},
+        }),
       }
     })
     vi.resetModules()

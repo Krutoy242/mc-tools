@@ -69,16 +69,18 @@ describe('verified --detach & sync-first tip', () => {
 
   it('verifies JVM start on --detach, records gamePid, and emits sync-first stderr tip', async () => {
     const dir = mkPack()
-    let polls = 0
+    let launched = false
     vi.doMock('../src/launcher/index.js', async () => {
       const actual = await vi.importActual<typeof import('../src/launcher/index.js')>('../src/launcher/index.js')
       return {
         ...actual,
         resolveLauncher: () => ({
           name  : 'fake',
-          getPid: async () => ++polls >= 2 ? 4242 : null,
-          launch: async () => {},
-          kill  : async () => {},
+          getPid: async () => launched ? 4242 : null,
+          launch: async () => {
+            launched = true
+          },
+          kill: async () => {},
         }),
       }
     })
@@ -116,5 +118,122 @@ describe('verified --detach & sync-first tip', () => {
       vi.doUnmock('../src/launcher/index.js')
       clearAgentLease(dir)
     }
-  })
+  }, 20_000)
+
+  it('never accepts the PID it just killed as the newly launched JVM', async () => {
+    const dir = mkPack()
+    // Before the launch: the old game (555). After it: 555 is still listed for one
+    // poll (a dying process), then the real new JVM (777).
+    let launched = false
+    let afterLaunch = 0
+    vi.doMock('../src/launcher/index.js', async () => {
+      const actual = await vi.importActual<typeof import('../src/launcher/index.js')>('../src/launcher/index.js')
+      return {
+        ...actual,
+        resolveLauncher: () => ({
+          name  : 'fake',
+          getPid: async () => {
+            if (!launched) return 555
+            afterLaunch++
+            return afterLaunch === 1 ? 555 : 777
+          },
+          launch: async () => {
+            launched = true
+          },
+          kill: async () => {},
+        }),
+      }
+    })
+    vi.resetModules()
+    const { runRestart } = await import('../src/core/commands.js')
+    const prevEnv = process.env.REDUCER_DETACH_VERIFY_MS
+    process.env.REDUCER_DETACH_VERIFY_MS = '3000'
+    try {
+      const code = await runRestart({
+        mcPath : dir,
+        dry    : false,
+        full   : false,
+        disable: [],
+        enable : [],
+        only   : [],
+        detach : true,
+      })
+      expect(code).toBe(0)
+      expect(readAgentLease(dir)?.gamePid).toBe(777)
+    }
+    finally {
+      process.env.REDUCER_DETACH_VERIFY_MS = prevEnv
+      vi.doUnmock('../src/launcher/index.js')
+      clearAgentLease(dir)
+    }
+  }, 20_000)
+
+  it('releases the AgentLease when the launcher throws mid-detach', async () => {
+    const dir = mkPack()
+    vi.doMock('../src/launcher/index.js', async () => {
+      const actual = await vi.importActual<typeof import('../src/launcher/index.js')>('../src/launcher/index.js')
+      return {
+        ...actual,
+        resolveLauncher: () => ({
+          name  : 'fake',
+          getPid: async () => null,
+          launch: async () => {
+            throw new Error('prismlauncher is not on PATH')
+          },
+          kill: async () => {},
+        }),
+      }
+    })
+    vi.resetModules()
+    const { runRestart } = await import('../src/core/commands.js')
+    try {
+      await expect(runRestart({
+        mcPath : dir,
+        dry    : false,
+        full   : false,
+        disable: [],
+        enable : [],
+        only   : [],
+        detach : true,
+      })).rejects.toThrow(/not on PATH/)
+      expect(readAgentLease(dir)).toBeNull()
+    }
+    finally {
+      vi.doUnmock('../src/launcher/index.js')
+      clearAgentLease(dir)
+    }
+  }, 20_000)
+
+  it('keeps the session file when a jar rename fails, so --continue can finish it', async () => {
+    const dir = mkPack()
+    vi.doMock('../src/launcher/index.js', async () => {
+      const actual = await vi.importActual<typeof import('../src/launcher/index.js')>('../src/launcher/index.js')
+      return {
+        ...actual,
+        resolveLauncher: () => ({ name: 'fake', getPid: async () => null, launch: async () => {}, kill: async () => {} }),
+      }
+    })
+    vi.doMock('../src/core/modActions.js', async () => {
+      const actual = await vi.importActual<typeof import('../src/core/modActions.js')>('../src/core/modActions.js')
+      return {
+        ...actual,
+        applyPlan: async (_plan: unknown, dry: boolean) => ({
+          failed: dry ? [] : [{ mod: { fileName: 'alpha.jar', fileNameNoExt: 'alpha' }, error: 'EPERM: file is locked' }],
+        }),
+      }
+    })
+    vi.resetModules()
+    const { runAction } = await import('../src/core/commands.js')
+    const { clearSession: clear, readSession } = await import('../src/session/lock.js')
+    try {
+      const code = await runAction({ mcPath: dir, kind: 'disable', queries: ['alpha'], dry: false })
+      expect(code).toBe(1)
+      expect(readSession(dir)).not.toBeNull()
+    }
+    finally {
+      vi.doUnmock('../src/core/modActions.js')
+      vi.doUnmock('../src/launcher/index.js')
+      clear(dir)
+    }
+  }, 20_000)
 })
