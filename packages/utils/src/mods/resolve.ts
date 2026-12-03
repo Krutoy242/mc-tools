@@ -14,6 +14,7 @@ export interface ResolvableAddon {
   addonID       : number | string
   name          : string
   fileNameOnDisk: string
+  modids?       : string[]
 }
 
 /** Strip jar extensions, `.disabled` toggles and the `-patched` marker. */
@@ -30,6 +31,7 @@ function canon(s: string): string {
 export type MatchReason
   = | 'id'
     | 'name-exact'
+    | 'modid-exact'
     | 'file-exact'
     | 'name-canon'
     | 'file-canon'
@@ -70,6 +72,7 @@ export function matchAddons<T extends ResolvableAddon>(addons: T[], query: strin
 
     if (id === q) consider(1000, 'id')
     if (name === q) consider(900, 'name-exact')
+    if (addon.modids?.some(m => m.toLowerCase() === q)) consider(880, 'modid-exact')
     if (file === q) consider(850, 'file-exact')
     if (qc && nameC === qc) consider(800, 'name-canon')
     if (qc && fileC === qc) consider(780, 'file-canon')
@@ -90,9 +93,9 @@ export type Resolution<T>
     | { kind: 'ambiguous', query: string, candidates: T[] }
 
 /**
- * Collapse a ranked match list into a single decision. A unique top score wins;
- * a tie at the top is reported as ambiguous so callers can refuse to act on a
- * guess. Pass `topN` to bound how many candidates an ambiguous result lists.
+ * Collapse a ranked match list into a single decision. Exact matches outrank
+ * substrings; multiple pure-substring hits are reported as ambiguous instead
+ * of silently picking the shortest name.
  */
 export function resolveAddon<T extends ResolvableAddon>(
   addons: T[],
@@ -103,7 +106,7 @@ export function resolveAddon<T extends ResolvableAddon>(
   if (matches.length === 0) return { kind: 'notfound', query }
   const top = matches[0].score
   const tied = matches.filter(m => m.score === top)
-  if (tied.length > 1) {
+  if (tied.length > 1 || (top < 500 && matches.length > 1)) {
     return { kind: 'ambiguous', query, candidates: matches.slice(0, topN).map(m => m.addon) }
   }
   return { kind: 'ok', addon: matches[0].addon }
