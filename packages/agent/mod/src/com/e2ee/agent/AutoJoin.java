@@ -197,6 +197,15 @@ final class AutoJoin {
     }
 
     private static void pollJoining() {
+        String fatal = Mc.screenNameSafe();
+        if (Telemetry.isFatalScreen(fatal)) {
+            String failedWorld = targetWorld;
+            state = ST_FAILED;
+            targetWorld = null;
+            AgentMod.LOG.warn("E2EE-AGENT join aborted at fatal screen: " + fatal);
+            logTransition("failed", failedWorld, "fatal screen: " + fatal);
+            return;
+        }
         if (!isWorldLoadedNow()) {
             if (!launchInProgress && queuedSpec == null && !isIntegratedServerRunningNow()) {
                 String failedWorld = targetWorld;

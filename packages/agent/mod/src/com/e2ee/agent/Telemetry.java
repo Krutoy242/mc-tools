@@ -206,7 +206,8 @@ final class Telemetry {
             || "GuiConfirmation".equals(screen)
             || "GuiNotification".equals(screen)
             || "GuiDisconnected".equals(screen)
-            || "GuiGameOver".equals(screen);
+            || "GuiGameOver".equals(screen)
+            || isFatalScreen(screen);
         Object srv = Mc.integratedServerSafe();
         if (inWorld && !paused && !loading && isClientPlayerAliveSafe()
             && isIntegratedServerAlive(srv) && AutoJoin.areTestRulesReady()) {
@@ -232,18 +233,22 @@ final class Telemetry {
         }
         // Same vocabulary as the reducer's FATAL_SCREEN_RE (monitor.ts): fatal
         // *screens* only. A bare "Error" substring also matched benign GUIs such
-        // as a config-error notification, which must not veto auto-join.
-        return screen.contains("InitError")
-            || screen.contains("MemoryError")
-            || screen.contains("FatalError")
-            || screen.contains("ErrorScreen")
-            || screen.contains("CrashScreen")
-            || screen.contains("CustomModLoadingError")
-            || screen.contains("ModsMissing")
-            || screen.contains("MissingMods")
-            || screen.contains("WrongMinecraftVersion")
-            || screen.contains("DuplicateMods")
-            || screen.contains("SortingException");
+        // as a config-error notification, which must not veto auto-join. Matching
+        // is case-insensitive so it agrees with the reducer's regex.
+        String s = screen.toLowerCase();
+        return s.contains("initerror")
+            || s.contains("memoryerror")
+            || s.contains("fatalerror")
+            || s.contains("errorscreen")
+            || s.contains("crashscreen")
+            || s.contains("custommodloadingerror")
+            || s.contains("modsmissing")
+            || s.contains("missingmods")
+            || s.contains("wrongminecraft")
+            || s.contains("dupesfound")
+            || s.contains("duplicatemods")
+            || s.contains("sortingproblem")
+            || s.contains("sortingexception");
     }
 
     static boolean isPlayerReadyNow(String screen, boolean inWorld, boolean paused, boolean ticking) {
