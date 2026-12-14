@@ -1,16 +1,19 @@
-import { exec } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { markdownToHtml } from '../utils/markdown.js'
 
-const execAsync = promisify(exec)
+const execFileAsync = promisify(execFile)
+const SAFE_SEGMENT = /^[\w.-]+$/
 
 const ghCache = new Map<string, string | undefined>()
 
 export function extractGitHubCompare(text: string): { owner: string, repo: string, base: string, head: string } | undefined {
   // eslint-disable-next-line regexp/no-misleading-capturing-group
-  const match = text.match(/github\.com\/([^/]+)\/([^/]+)\/compare\/([^\s">]+)\.\.\.([^\s">]+)/i)
+  const match = text.match(/github\.com\/([^/\s"'<>)]+)\/([^/\s"'<>)]+)\/compare\/([^\s"'<>)]+)\.\.\.([^\s"'<>)]+)/i)
   if (!match) return undefined
-  return { owner: match[1], repo: match[2], base: match[3], head: match[4] }
+  const [, owner, repo, base, head] = match
+  if (![owner, repo, base, head].every(s => SAFE_SEGMENT.test(s))) return undefined
+  return { owner, repo, base, head }
 }
 
 export async function fetchGitHubChangelog(owner: string, repo: string, base: string, head: string): Promise<string | undefined> {
@@ -19,8 +22,9 @@ export async function fetchGitHubChangelog(owner: string, repo: string, base: st
 
   try {
     // Try release notes for head first
-    const { stdout: releaseBody } = await execAsync(
-      `gh api repos/${owner}/${repo}/releases/tags/${head} --jq ".body"`,
+    const { stdout: releaseBody } = await execFileAsync(
+      'gh',
+      ['api', `repos/${owner}/${repo}/releases/tags/${head}`, '--jq', '.body'],
       { encoding: 'utf8', timeout: 10000 }
     )
     if (releaseBody?.trim() && !releaseBody.includes('Full Changelog')) {
@@ -30,8 +34,9 @@ export async function fetchGitHubChangelog(owner: string, repo: string, base: st
     }
 
     // Fallback to compare API
-    const { stdout: compareJson } = await execAsync(
-      `gh api repos/${owner}/${repo}/compare/${base}...${head}`,
+    const { stdout: compareJson } = await execFileAsync(
+      'gh',
+      ['api', `repos/${owner}/${repo}/compare/${base}...${head}`],
       { encoding: 'utf8', timeout: 10000 }
     )
     const compare = JSON.parse(compareJson) as { commits?: Array<{ commit?: { message?: string } }> }

@@ -37,4 +37,23 @@ describe('markdownToHtml', () => {
   it('wraps a list item in a <ul>', () => {
     expect(markdownToHtml('* single item')).toBe('<ul><li>single item</li></ul>')
   })
+
+  it('wraps multi-item lists in a single <ul> without <br> between items', () => {
+    expect(markdownToHtml('- first\n- second')).toBe('<ul><li>first</li><li>second</li></ul>')
+  })
+
+  it('normalizes CRLF line endings for headings, rules, and lists', () => {
+    expect(markdownToHtml('## Title\r\n---\r\n- item 1\r\n- item 2')).toBe(
+      '<h2>Title</h2><hr/><ul><li>item 1</li><li>item 2</li></ul>'
+    )
+  })
+
+  it('preserves nested sub-bullets instead of merging them into parent text', () => {
+    expect(markdownToHtml('- parent\n  - child')).toBe('<ul><li>parent</li><li>child</li></ul>')
+    expect(markdownToHtml('- parent\n  continued')).toBe('<ul><li>parent continued</li></ul>')
+  })
+
+  it('does not turn bullet markers into italics when the item contains *italic*', () => {
+    expect(markdownToHtml('  * foo *bar*')).toBe('<ul><li>foo <i>bar</i></li></ul>')
+  })
 })

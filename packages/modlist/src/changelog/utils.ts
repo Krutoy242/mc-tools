@@ -15,37 +15,33 @@ interface VersionHeading {
 
 function extractVersionHeadings(html: string): VersionHeading[] {
   const headings: VersionHeading[] = []
-  const tagRegex = /<(?:h[1-6]|b)[^>]*>/gi
+  const tagRegex = /<(h[1-6]|b)(?=[\s>])[^>]*>([\s\S]*?)<\/\1>/gi
 
-  let tagMatch = tagRegex.exec(html)
-  while (tagMatch !== null) {
-    const start = tagMatch.index + tagMatch[0].length
-    const endTagMatch = html.slice(start).match(/<\/(?:h[1-6]|b)>/i)
-    if (!endTagMatch) {
-      tagMatch = tagRegex.exec(html)
-      continue
-    }
-
-    const text = html.slice(start, start + (endTagMatch.index ?? 0))
-    const versionMatch = text.match(/\d+(?:\.\d+)+/g)
+  let match = tagRegex.exec(html)
+  while (match !== null) {
+    const text = match[2]
+      .replace(/<[^>]+>/g, '')
+      .replace(/\b(?:for\s+)?minecraft\s+v?\d+(?:\.\d+)+/gi, '')
+    const versionMatch = text.match(/\d+(?:\.\d+)+(?:[-._+][a-z][a-z0-9]*(?:[-._+][a-z0-9]+)*)?/gi)
     if (versionMatch) {
       // Use the last version number in the heading (e.g. "1.12.2-2.3.2" -> "2.3.2")
-      headings.push({ version: versionMatch[versionMatch.length - 1], index: tagMatch.index })
+      headings.push({ version: versionMatch[versionMatch.length - 1], index: match.index })
     }
 
-    tagMatch = tagRegex.exec(html)
+    match = tagRegex.exec(html)
   }
 
   return headings
 }
 
 function extractLiFingerprint(liHtml: string): string {
+  const text = liHtml.replace(/<[^>]+>/g, '').trim().slice(0, 80)
   const hrefMatch = liHtml.match(/href=["']([^"']+)["']/)
   if (hrefMatch) {
     const segments = hrefMatch[1].split('/')
-    return `href:${segments.at(-1)!.slice(0, 40)}`
+    return `href:${segments.at(-1)!.slice(0, 40)}|${text}`
   }
-  return liHtml.replace(/<[^>]+>/g, '').trim().slice(0, 80)
+  return text
 }
 
 function extractLiItems(html: string) {
@@ -135,7 +131,22 @@ export function truncateOverlap(
 export function isPlaceholderChangelog(text: string): boolean {
   if (!text) return true
   const trimmed = text.trim()
-  if (trimmed.length < 30) return true
+  if (trimmed.length < 30) {
+    const strippedShort = trimmed.replace(/<[^>]+>/g, '').trim()
+    if (!strippedShort || PLACEHOLDER_PATTERNS.readChangelog.test(strippedShort)) return true
+    return !/<li[^>]*>\s*\S/i.test(trimmed) && strippedShort.length < 15
+  }
+  const stripped = trimmed.replace(/<[^>]+>/g, '').trim()
+  if (stripped.length >= 250) return false
+  const withoutCompare = trimmed
+    .replace(/<p[^>]*>\s*(?:<strong>|<b>)?Full Changelog(?:<\/strong>|<\/b>)?[\s\S]*?<\/p>/gi, '')
+    .replace(/^(?:\*\*)?Full Changelog(?:\*\*)?\s*:.*$/gim, '')
+    .replace(/https?:\/\/(?:github\.com\/[^/\s"'<>]+\/[^/\s"'<>]+\/compare\/\S+|modrinth\.com\/mod\/[^/\s"'<>]+\/changelog\S*)/gi, '')
+    .replace(/<[^>]+>/g, '')
+    .trim()
+  if (withoutCompare.length >= 30 || (/<li[^>]*>\s*\S/i.test(trimmed) && withoutCompare.length >= 10)) {
+    return false
+  }
   if (PLACEHOLDER_PATTERNS.fullChangelog.test(trimmed)) return true
   if (/full changelog/i.test(trimmed)) return true
   if (PLACEHOLDER_PATTERNS.readChangelog.test(trimmed)) return true
@@ -150,11 +161,14 @@ export function isPlaceholderChangelog(text: string): boolean {
 export function truncateToLength(html: string, maxLength: number): string {
   if (!html || html.length <= maxLength) return html
 
-  const searchEnd = Math.min(maxLength, html.length)
   let bestIndex = -1
+  let bestTag = ''
   for (const tag of ['</li>', '</p>', '</ul>']) {
-    const idx = html.lastIndexOf(tag, searchEnd)
-    if (idx > bestIndex) bestIndex = idx + tag.length
+    const idx = html.lastIndexOf(tag, Math.max(0, maxLength - tag.length))
+    if (idx >= 0 && idx + tag.length > bestIndex) {
+      bestIndex = idx + tag.length
+      bestTag = tag
+    }
   }
 
   if (bestIndex > 0) {
@@ -162,41 +176,74 @@ export function truncateToLength(html: string, maxLength: number): string {
     const remaining = html.slice(bestIndex).match(/<li[^>]*>/gi)
     const remainingCount = remaining?.length ?? 0
     if (remainingCount > 0) {
-      return `${truncated}<li><em>... and ${remainingCount} more change${remainingCount > 1 ? 's' : ''}</em></li>`
+      const note = `... and ${remainingCount} more change${remainingCount > 1 ? 's' : ''}`
+      if (bestTag === '</li>') {
+        return `${truncated}<li><em>${note}</em></li></ul>`
+      }
+      return `${truncated}<p><em>${note}</em></p>`
     }
+    if (bestTag === '</li>') return `${truncated}</ul>`
     return truncated
   }
 
   return `${html.slice(0, maxLength)}...`
 }
 
-export function decodeLinkout(text: string): string | undefined {
-  const mdMatch = text.match(/\/linkout\?remoteUrl=([^"\s)]+)/i)
-  if (mdMatch) {
+function safeDecodeLinkoutParam(encoded: string): string | undefined {
+  let value = encoded
+  for (let i = 0; i < 2; i++) {
+    if (/^https?:\/\//i.test(value)) break
+    if (!/%[0-9a-f]{2}/i.test(value)) break
     try {
-      return decodeURIComponent(decodeURIComponent(mdMatch[1]))
+      const decoded = decodeURIComponent(value)
+      if (decoded === value) break
+      value = decoded
     }
     catch {
-      /* empty */
+      break
     }
   }
-  const htmlMatch = text.match(/href=["'][^"']*\/linkout\?remoteUrl=([^"\s]+)["']/i)
+  return /^https?:\/\//i.test(value) ? value : undefined
+}
+
+export function decodeLinkout(text: string): string | undefined {
+  const mdMatch = text.match(/\/linkout\?remoteUrl=([^"'\s)&]+)/i)
+  if (mdMatch) {
+    const decoded = safeDecodeLinkoutParam(mdMatch[1])
+    if (decoded) return decoded
+  }
+  const htmlMatch = text.match(/href=["'][^"']*\/linkout\?remoteUrl=([^"'\s&]+)(?:&[^"'\s]*)?["']/i)
   if (htmlMatch) {
-    try {
-      return decodeURIComponent(decodeURIComponent(htmlMatch[1]))
-    }
-    catch {
-      /* empty */
-    }
+    const decoded = safeDecodeLinkoutParam(htmlMatch[1])
+    if (decoded) return decoded
   }
   return undefined
+}
+
+export function unwrapLinkouts(html: string): string {
+  return html.replace(
+    /(href=["'])[^"']*\/linkout\?remoteUrl=([^"'\s&]+)(?:&[^"'\s]*)?(["'])/gi,
+    (full, pre: string, encoded: string, post: string) => {
+      const decoded = safeDecodeLinkoutParam(encoded)
+      if (!decoded) return full
+      const safeHref = decoded
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+      return `${pre}${safeHref}${post}`
+    }
+  )
 }
 
 export function cleanChangelogHtml(html: string): string {
   if (!html) return ''
 
+  // Unwrap CurseForge /linkout?remoteUrl=... links so they work outside curseforge.com
+  let cleaned = unwrapLinkouts(html)
+
   // Strip leading <h1>Changelog</h1> (common in CurseForge HTML)
-  let cleaned = html.replace(/^\s*<h1[^>]*>\s*Changelog\s*<\/h1>\s*/i, '')
+  cleaned = cleaned.replace(/^\s*<h1[^>]*>\s*Changelog\s*<\/h1>\s*/i, '')
 
   // Strip leading <h2>Changelog</h2>
   cleaned = cleaned.replace(/^\s*<h2[^>]*>\s*Changelog\s*<\/h2>\s*/i, '')
@@ -231,7 +278,7 @@ export function isEmptyChangelog(html: string): boolean {
 }
 
 export function extractMarkdownChangelogLink(html: string): string | undefined {
-  const stripped = html.trim()
+  const stripped = unwrapLinkouts(html).trim()
   const inner = stripped.replace(/^<p[^>]*>(.*?)<\/p>$/i, '$1').trim()
 
   // Bare URL to markdown or changelog
@@ -240,15 +287,15 @@ export function extractMarkdownChangelogLink(html: string): string | undefined {
   }
 
   // Markdown link
-  const mdMatch = inner.match(/^\[[^\]]+\]\(([^)]*(?:\.md|changelog|changes)[^)]*)\)$/i)
+  const mdMatch = inner.match(/^\[[^\]]+\]\((https?:\/\/[^)]*(?:\.md|changelog|changes)[^)]*)\)$/i)
   if (mdMatch) return mdMatch[1]
 
   // HTML link (entire content is just the link)
-  const htmlMatch = inner.match(/^<a[^>]*href=["']([^"']*(?:\.md|changelog|changes)[^"']*)["'][^>]*>.*?<\/a>$/i)
+  const htmlMatch = inner.match(/^<a[^>]*href=["'](https?:\/\/[^"']*(?:\.md|changelog|changes)[^"']*)["'][^>]*>.*?<\/a>$/i)
   if (htmlMatch) return htmlMatch[1]
 
   // First block is a link paragraph to a changelog file
-  const firstBlockMatch = stripped.match(/^<p[^>]*>\s*<a[^>]*href=["']([^"']*(?:\.md|changelog|changes)[^"']*)["'][^>]*>.*?<\/a>\s*<\/p>/i)
+  const firstBlockMatch = stripped.match(/^<p[^>]*>\s*<a[^>]*href=["'](https?:\/\/[^"']*(?:\.md|changelog|changes)[^"']*)["'][^>]*>.*?<\/a>\s*<\/p>/i)
   if (firstBlockMatch) return firstBlockMatch[1]
 
   return undefined
@@ -267,7 +314,7 @@ export function stripGarbagePreamble(html: string): string {
     result = result.replace(/^(?:<br\s*\/?>\s*|<hr\s*\/?>\s*|\s)+/, '')
 
     // Empty paragraphs
-    const emptyPara = result.match(/^<p[\s\S]*>\s*<\/p>\s*/i)
+    const emptyPara = result.match(/^<p(?:\s[^>]*)?>\s*<\/p>\s*/i)
     if (emptyPara) {
       result = result.slice(emptyPara[0].length)
       continue
@@ -290,7 +337,7 @@ export function stripGarbagePreamble(html: string): string {
         return lowerText === lt || lowerText.startsWith(`${lt}:`) || lowerText.startsWith(`${lt} since`)
       })
       const isChangesSince = /^Changes\s+since\s+[\w.]+/i.test(headingText)
-      const isVersionHeading = /^(?:v(?:ersion)?\s*)?\d+(?:[.\-]\d+)+(?:\s+changelog)?/i.test(headingText)
+      const isVersionHeading = /^\[?(?:v(?:ersion)?\s*)?\d+(?:[.\-]\d+)+\]?(?:\s+changelog)?/i.test(headingText)
       if (isGarbageTitle || isChangesSince || isVersionHeading) {
         result = result.slice(headingMatch[0].length)
         continue
@@ -299,7 +346,7 @@ export function stripGarbagePreamble(html: string): string {
 
     // Mod name + Changelog/Changes headings
     const modHeadingRegex = new RegExp(
-      `^<h[1-6][^>]*>[^<]*\S\s+(?:${modNamePatterns})\s*<\/h[1-6]>\s*`,
+      String.raw`^<h[1-6][^>]*>[^<]*\S\s+(?:${modNamePatterns})\s*</h[1-6]>\s*`,
       'i'
     )
     const modHeading = result.match(modHeadingRegex)
@@ -326,26 +373,29 @@ export function stripGarbagePreamble(html: string): string {
 const mdCache = new Map<string, string>()
 
 function versionMatches(text: string, version: string): boolean {
-  const escaped = version.replace(/\./g, '\\.')
-  const regex = new RegExp(`(^|[^\\d.])${escaped}([^\\d.]|$)`)
+  const escaped = version
+    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/[-_\s]+/g, '[-_.\\s]+')
+  const regex = new RegExp(`(^|[^\\da-z.])${escaped}(?![\\da-z.]|-[a-z0-9])`, 'i')
   return regex.test(text)
 }
 
-function extractVersionSection(md: string, versionHint: string): string | undefined {
-  const lines = md.split('\n')
+export function extractVersionSection(md: string, versionHint: string): string | undefined {
+  const lines = md.replace(/\r\n?/g, '\n').split('\n')
   let startIdx = -1
   let headingLevel = 0
+  const plainVersionRe = /^(?:\[?v?\d+(?:\.\d+)+(?:[-._+][a-zA-Z0-9]+)*\]?\s*[:\-]\s*)+/
 
   for (let i = 0; i < lines.length; i++) {
     // Markdown heading: # Title
-    const mdMatch = lines[i].match(/^(#{1,6}) (.*)$/)
+    const mdMatch = lines[i].match(/^(#{1,6})\s+(\S.*)$/)
     if (mdMatch && versionMatches(mdMatch[2], versionHint)) {
       startIdx = i
       headingLevel = mdMatch[1].length
       break
     }
     // Plain version line: 1.2.3: or 1.2.3 - or [1.2.3]
-    const plainMatch = lines[i].match(/^(?:\[?v?\d+(?:\.\d+)+\]?\s*[:\-]\s*)+/)
+    const plainMatch = lines[i].match(plainVersionRe)
     if (plainMatch && versionMatches(lines[i], versionHint)) {
       startIdx = i
       headingLevel = 99 // treat as lowest priority, only split on next version line
@@ -359,7 +409,7 @@ function extractVersionSection(md: string, versionHint: string): string | undefi
   for (let i = startIdx + 1; i < lines.length; i++) {
     if (headingLevel === 99) {
       // For plain version lines, stop at next plain version line or markdown heading
-      if (/^#{1,6}\s/.test(lines[i]) || /^(?:\[?v?\d+(?:\.\d+)+\]?\s*[:\-]\s*)+/.test(lines[i])) {
+      if (/^#{1,6}\s/.test(lines[i]) || plainVersionRe.test(lines[i])) {
         endIdx = i
         break
       }
@@ -402,6 +452,12 @@ export async function fetchMarkdownChangelog(url: string, versionHint?: string):
   if (versionHint) {
     const section = extractVersionSection(md, versionHint)
     if (section) return markdownToHtml(section)
+    const isPrerelease = /[-._+](?:dev|alpha|beta|rc|pre|snapshot)\b/i.test(versionHint)
+    const baseVersion = versionHint.match(/^\d+(?:\.\d+)+/)?.[0]
+    if (!isPrerelease && baseVersion && baseVersion !== versionHint) {
+      const baseSection = extractVersionSection(md, baseVersion)
+      if (baseSection) return markdownToHtml(baseSection)
+    }
     return undefined
   }
 

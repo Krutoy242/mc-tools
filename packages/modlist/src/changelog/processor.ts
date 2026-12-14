@@ -70,8 +70,9 @@ function normalizeChangelog(raw: string): string {
   return html
 }
 
-function extractVersionFromFilename(filename: string): string | undefined {
-  const matches = filename.match(/\d+(?:\.\d+)+/g)
+export function extractVersionFromFilename(filename: string): string | undefined {
+  const base = filename.replace(/\.jar$/i, '')
+  const matches = base.match(/\d+(?:\.\d+)+(?:[-._+][a-z][a-z0-9]*(?:[-._+][a-z0-9]+)*)?/gi)
   return matches ? matches[matches.length - 1] : undefined
 }
 
@@ -165,7 +166,8 @@ export async function buildModChangelog(
   const tExternal = performance.now()
   const resolvedChangelogs: ResolvedChangelog[] = await Promise.all(
     normalizedChangelogs.map(async (item) => {
-      if (isPlaceholderChangelog(item.content)) {
+      const isPlaceholder = isPlaceholderChangelog(item.content)
+      if (isPlaceholder) {
         const resolved = await resolveExternalChangelog(
           item.content,
           lowFile.installedFile.fileDate,
@@ -183,13 +185,22 @@ export async function buildModChangelog(
         if (resolved) {
           return { ...item, content: resolved, mdLinkUrl: mdLink }
         }
-        // Markdown link resolved but section is empty - track URL for fallback
-        return { ...item, content: '', mdLinkUrl: mdLink }
+        // Only fall back to a bare link when there is no real changelog body after the link.
+        const trimmedContent = item.content.trim()
+        const bodyWithoutLeadLink = trimmedContent
+          .replace(/^<p[^>]*>\s*<a[^>]*>.*?<\/a>\s*<\/p>\s*/i, '')
+          .trim()
+        const hadLeadLinkParagraph = bodyWithoutLeadLink !== trimmedContent
+        const hasRealListBody = /<li[^>]*>\s*\S/i.test(bodyWithoutLeadLink)
+        if (!hadLeadLinkParagraph || isEmptyChangelog(bodyWithoutLeadLink) || (!hasRealListBody && isPlaceholderChangelog(bodyWithoutLeadLink))) {
+          return { ...item, content: '', mdLinkUrl: mdLink }
+        }
+        return { ...item, content: bodyWithoutLeadLink }
       }
 
       // Only extract linkout from short/placeholder content, not from full changelogs
       const strippedText = item.content.replace(/<[^>]+>/g, '').trim()
-      const linkout = strippedText.length < 200 ? decodeLinkout(item.content) : undefined
+      const linkout = isPlaceholder || strippedText.length < 200 ? decodeLinkout(item.content) : undefined
       if (linkout) {
         const linkoutMdLink = extractMarkdownChangelogLink(linkout)
         if (linkoutMdLink) {
@@ -200,7 +211,9 @@ export async function buildModChangelog(
           }
           return { ...item, content: '', mdLinkUrl: linkoutMdLink }
         }
-        return { ...item, content: '', linkout }
+        if (isPlaceholder) {
+          return { ...item, content: '', linkout }
+        }
       }
 
       return item
@@ -236,33 +249,33 @@ export async function buildModChangelog(
   if (verbose) process.stdout.write(`[${modId}] Old changelog fetched (${formatDuration(performance.now() - tOld)})\n`)
 
   // Phase 4: Build processed changelog list
+  // `resolvedChangelogs` is newest-first; append older baselines at the end so
+  // `allVersions.slice(i + 1)` compares each version against older versions.
+  const baselines: Array<{ versionName: string, content: string, linkout?: string, mdLinkUrl?: string }> = []
+  if (extraBefore && extraBefore.fileId !== baselineFileId) {
+    baselines.push({ versionName: extraBefore.fileName.replace(/\.jar$/, ''), content: normalizeChangelog(extraBefore.changelog) })
+  }
+  baselines.push({ versionName: lowFile.installedFile.fileName.replace(/\.jar$/, ''), content: oldMd })
+
   const allVersions: Array<{ versionName: string, content: string, linkout?: string, mdLinkUrl?: string }> = [
-    { versionName: lowFile.installedFile.fileName.replace(/\.jar$/, ''), content: oldMd },
     ...resolvedChangelogs.map(item => ({
       versionName: item.fileName.replace(/\.jar$/, ''),
       content    : item.content,
       linkout    : item.linkout,
       mdLinkUrl  : item.mdLinkUrl,
     })),
-    ...extraBefore
-      ? [{
-          versionName: extraBefore.fileName.replace(/\.jar$/, ''),
-          content    : normalizeChangelog(extraBefore.changelog),
-          linkout    : undefined as string | undefined,
-        }]
-      : [],
+    ...baselines,
   ]
 
-  // Phase 5: Truncate overlaps (compare each version against all newer versions)
-  for (let i = allVersions.length - 2; i >= 0; i--) {
-    const newerTexts = allVersions.slice(i + 1).map(v => v.content)
-    allVersions[i].content = truncateOverlap(allVersions[i].content, newerTexts)
+  // Phase 5: Truncate overlaps (compare each version against all older versions)
+  for (let i = resolvedChangelogs.length - 1; i >= 0; i--) {
+    const olderTexts = allVersions.slice(i + 1).map(v => v.content)
+    allVersions[i].content = truncateOverlap(allVersions[i].content, olderTexts)
   }
 
-  // Phase 6: Build final processed list (skip old baseline and extraBefore, skip empty, cleanup HTML)
+  // Phase 6: Build final processed list (skip baselines, skip empty, cleanup HTML)
   const processed: ProcessedChangelog[] = []
-  const skipEnd = extraBefore ? 1 : 0
-  for (let i = 1; i < allVersions.length - skipEnd; i++) {
+  for (let i = 0; i < resolvedChangelogs.length; i++) {
     const item = allVersions[i]
     const linkout = item.linkout
 

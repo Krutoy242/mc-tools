@@ -16,7 +16,7 @@ export const GARBAGE_HEADING_PATTERNS = [
 
 // Heading patterns that are just version numbers (redundant when version is shown above)
 // These match headings like: "1.2.3", "v1.2.3", "Version 1.2.3", "1.12.2-2.0.4"
-export const VERSION_HEADING_PATTERN = '(?:v(?:ersion)?\\s*)?\\d+(?:[\\.\\-]\\d+)+(?:\\s+changelog)?'
+export const VERSION_HEADING_PATTERN = '\\[?(?:v(?:ersion)?\\s*)?\\d+(?:[\\.\\-]\\d+)+\\]?(?:\\s+changelog)?'
 
 // Mod name + Changelog/Changes heading patterns
 export const MOD_NAME_GARBAGE_PATTERNS = [

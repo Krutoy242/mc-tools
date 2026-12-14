@@ -17,12 +17,12 @@ export function sanitizeHtml(html: string): string {
  * Converts bold, italic, links, lists, horizontal rules and newlines.
  */
 function mergeListItemContinuations(md: string): string {
-  const lines = md.split('\n')
+  const lines = md.replace(/\r\n?/g, '\n').split('\n')
   const result: string[] = []
   let inListItem = false
 
   for (const line of lines) {
-    if (/^[*-] /.test(line)) {
+    if (/^\s*[*-] /.test(line)) {
       inListItem = true
       result.push(line)
     }
@@ -57,20 +57,23 @@ export function markdownToHtml(md: string): string {
     .replace(/^-{3,}$/gm, '<hr/>')
     // Convert bold
     .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
-    // Convert italic (avoid matching list markers at line start)
-    .replace(/(^|[^-*])\*([^*]+)\*(?!\*)/g, '$1<i>$2</i>')
+    // Convert italic (avoid matching list markers or opening spaces)
+    .replace(/(^|[^-*])\*([^\s*][^*\n]*?[^\s*]|[^\s*])\*(?!\*)/g, '$1<i>$2</i>')
     // Convert links
     .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>')
     // Convert list items
-    .replace(/^[*-] (.+)$/gm, '<li>$1</li>')
-    // Convert newlines to <br>
-    .replace(/\n/g, '<br>')
+    .replace(/^\s*[*-] (.+)$/gm, '<li>$1</li>')
 
-  // Wrap consecutive li in ul
-  html = html.replace(/(<li>.*?<\/li>)+/g, '<ul>$1</ul>')
+  // Wrap consecutive list items in a single <ul> before turning newlines into <br>
+  html = html.replace(/(?:<li>.*?<\/li>\n?)+/g, match =>
+    `<ul>${match.replace(/\n/g, '')}</ul>\n`)
 
-  // Collapse multiple consecutive <br> tags
+  // Convert remaining newlines to <br>
+  html = html.replace(/\n/g, '<br>')
+
+  // Collapse multiple consecutive <br> tags and stray <br> right after block elements
   html = html.replace(/(?:<br>\s*){2,}/g, '<br>')
+  html = html.replace(/(<\/(?:ul|h[1-6])>|<hr\s*\/?>)<br>/gi, '$1')
 
   return html
 }
