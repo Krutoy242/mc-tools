@@ -24,9 +24,10 @@ public class ClientProxy extends CommonProxy {
         MinecraftForge.EVENT_BUS.register(new AutoJoin());
         MinecraftForge.EVENT_BUS.register(new ScalarGuard());
         MinecraftForge.EVENT_BUS.register(new Telemetry());
-        Telemetry.startWatchdog();
-        AgentLog.logMsg("boot", "version", AgentMod.VERSION);
-        NoPause.apply();
         MinecraftForge.EVENT_BUS.register(new NoPause());
+        if (AutoJoin.hasAutomationBootSignal()) {
+            AgentMod.activateAutomation("boot");
+            NoPause.apply();
+        }
     }
 }

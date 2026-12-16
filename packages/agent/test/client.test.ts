@@ -69,6 +69,95 @@ describe('agent client', () => {
     expect(zs.errorCount).toBe(0)
   })
 
+  it('execCmd --wait polls state until Baritone finishes and handles death/failure/absent', async () => {
+    let polls = 0
+    mocks.push(await createMockAgent({
+      state: () => {
+        polls++
+        return {
+          ok      : true,
+          inWorld : true,
+          screen  : 'none',
+          inv     : [],
+          baritone: polls < 2
+            ? { loaded: true, active: true, pathing: true, process: 'CustomGoalProcess', goal: 'GoalBlock{x=10,y=4,z=20}' }
+            : { loaded: true, active: false, pathing: false, process: null, goal: null, lastEvent: 'AT_GOAL' },
+        }
+      },
+    }))
+    const res = await execCmd('/goto 10 4 20', { wait: true, timeoutMs: 5000 })
+    expect(res.ok).toBe(true)
+    expect(res.engine).toBe('baritone')
+    expect(res.baritone?.active).toBe(false)
+    expect(polls).toBeGreaterThanOrEqual(2)
+
+    await Promise.all(mocks.map(async m => m.close()))
+    mocks = []
+    mocks.push(await createMockAgent({
+      state: {
+        ok      : true,
+        inWorld : false,
+        screen  : 'GuiGameOver',
+        inv     : [],
+        baritone: { loaded: true, active: false, pathing: false, process: null, goal: null },
+      },
+    }))
+    const died = await execCmd('/goto 10 4 20', { wait: true, timeoutMs: 5000 })
+    expect(died.ok).toBe(false)
+    expect(died.err).toContain('GuiGameOver')
+
+    await Promise.all(mocks.map(async m => m.close()))
+    mocks = []
+    mocks.push(await createMockAgent({
+      cmd: {
+        ok      : true,
+        engine  : 'baritone',
+        success : 1,
+        output  : 'Goal: ...',
+        baritone: { loaded: true, active: true, pathing: true, eventSeq: 1 },
+      },
+      state: {
+        ok      : true,
+        inWorld : true,
+        screen  : 'none',
+        inv     : [],
+        baritone: { loaded: true, active: false, pathing: false, process: null, goal: null, lastEvent: 'CALC_FAILED', eventSeq: 2 },
+      },
+    }))
+    const failed = await execCmd('/goto 10 4 20', { wait: true, timeoutMs: 5000 })
+    expect(failed.ok).toBe(false)
+    expect(failed.err).toContain('CALC_FAILED')
+
+    await Promise.all(mocks.map(async m => m.close()))
+    mocks = []
+    mocks.push(await createMockAgent({
+      cmd: { ok: false, engine: 'baritone', err: 'baritone not loaded' },
+    }))
+    const absent = await execCmd('/goto 10 4 20')
+    expect(absent.ok).toBe(false)
+    expect(absent.err).toBe('baritone not loaded')
+
+    await Promise.all(mocks.map(async m => m.close()))
+    mocks = []
+    let statePolls = 0
+    mocks.push(await createMockAgent({
+      cmd: {
+        ok      : true,
+        engine  : 'baritone',
+        success : 1,
+        output  : '[Baritone] You are running Baritone v1.2.15',
+        baritone: { loaded: true, active: false, pathing: false, eventSeq: 0 },
+      },
+      state: () => {
+        statePolls++
+        return { ok: true, inWorld: false, screen: 'GuiCustom', inv: [] }
+      },
+    }))
+    const metaWait = await execCmd('/b version', { wait: true, timeoutMs: 5000 })
+    expect(metaWait.ok).toBe(true)
+    expect(statePolls).toBe(0)
+  })
+
   it('sendCommand rejects immediately if socket closes before replying', async () => {
     const { createServer } = await import('node:net')
     const srv = createServer(sock => sock.once('data', () => sock.destroy()))

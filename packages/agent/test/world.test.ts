@@ -4,7 +4,7 @@ interface WinvSlot { id?: string, n?: number }
 interface WinvReply { slots?: Array<WinvSlot | null> }
 interface OkReply { ok?: boolean, result?: unknown, slot?: number }
 
-const { execCmd, sendCommand, state } = await import('../src/index.ts')
+const { clickMouse, execCmd, sendCommand, state } = await import('../src/index.ts')
 
 // Gate: live scenarios only run against a real game; otherwise skipped.
 async function pingQuick(): Promise<boolean> {
@@ -39,8 +39,8 @@ describe.skipIf(!LIVE)('live world', () => {
     const tp = await execCmd(`/tp ${player} 8000.5 5 8004.5`)
     expect(tp.ok).toBe(true)
     await new Promise(r => setTimeout(r, 500))
-    const use = await sendCommand({ cmd: 'use', x: 8002, y: 4, z: 8000 }) as OkReply | undefined
-    expect(use?.result ?? use?.ok).toBeTruthy()
+    const use = await clickMouse({ button: 'right', x: 8002, y: 4, z: 8000 })
+    expect(use?.ok).toBeTruthy()
     for (let i = 0; i < 10; i++) {
       await new Promise(r => setTimeout(r, 500))
       const s = await state()

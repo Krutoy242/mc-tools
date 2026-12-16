@@ -190,6 +190,15 @@ const statusCmd = defineCommand({
       if (t.perf) {
         out(`PERF         : ${chalk.gray(formatPerf(t.perf))}`)
       }
+      if (t.baritone) {
+        const b = t.baritone
+        const bText = !b.loaded
+          ? (b.initError ? chalk.red(`INIT ERROR (${b.initError})`) : chalk.gray('not loaded'))
+          : b.active
+            ? chalk.cyan(`ACTIVE (${b.process ?? 'running'}${b.goal ? `, ${b.goal}` : ''})`)
+            : chalk.green('IDLE')
+        out(`BARITONE     : ${bText}`)
+      }
     }
     else {
       const ct = report.crafttweakerLog
@@ -269,10 +278,11 @@ const joinCmd = defineCommand({
 })
 
 const cmdSub = defineCommand({
-  meta: { name: 'cmd', description: 'Run a server command in the loaded world via e2ee-agent' },
+  meta: { name: 'cmd', description: 'Run a server or Baritone command via e2ee-agent' },
   args: {
     command: { type: 'positional', required: false, description: 'Command string' },
     timeout: { type: 'string', description: 'Timeout in ms (default 60000)' },
+    wait   : { type: 'boolean', description: 'Wait for Baritone task completion', default: false },
     json   : { type: 'boolean', description: 'Output JSON', default: false },
     cwd    : { type: 'string', description: 'Game directory override' },
   },
@@ -288,17 +298,33 @@ const cmdSub = defineCommand({
       return
     }
     const timeoutMs = args.timeout ? parseNum(args.timeout, '--timeout') : 60_000
-    const res = await execCmd(fullCmd, { timeoutMs })
+    const res = await execCmd(fullCmd, { timeoutMs, wait: args.wait })
     const cleanOutput = stripMcFormatting(res.output)
-    appendMcLog(gameDir, 'mc.cmd', { command: res.command, ok: res.ok, ms: Math.round(res.ms), output: cleanOutput.slice(0, 300), perf: res.perf })
+    appendMcLog(gameDir, 'mc.cmd', {
+      command: res.command,
+      engine : res.engine ?? null,
+      ok     : res.ok,
+      ms     : Math.round(res.ms),
+      output : cleanOutput.slice(0, 300),
+      hint   : res.hint ?? null,
+      perf   : res.perf,
+    })
     if (args.json) {
       out(JSON.stringify({ ...res, output: cleanOutput }, null, 2))
     }
-    else if (cleanOutput) {
-      out(cleanOutput)
-    }
-    else if (!res.ok) {
-      out('(command failed with no output)')
+    else {
+      if (cleanOutput) {
+        out(cleanOutput)
+      }
+      if (!res.ok && res.err && !cleanOutput.includes(res.err)) {
+        out(res.err)
+      }
+      else if (!res.ok && !cleanOutput) {
+        out('(command failed with no output)')
+      }
+      if (res.hint) {
+        out(chalk.yellow(`HINT: ${res.hint}`))
+      }
     }
     if (!res.ok) process.exitCode = 1
   },
@@ -569,7 +595,7 @@ const lookCmd = defineCommand({
       throw new Error('Usage: pnpm mc look <x> <y> <z> [--face ...] [--lock] | --at x,y,z | --yaw Y --pitch P | --unlock')
     }
     const r = await lookAt(req)
-    appendMcLog(gameDir, 'mc.look', { ...req, ok: r.ok === true })
+    appendMcLog(gameDir, 'mc.look', { ...req, ok: r.ok === true, hint: typeof r.hint === 'string' ? r.hint : null })
     if (r.ok !== true) {
       consola.error(String(r.err ?? JSON.stringify(r)))
       process.exitCode = 1
@@ -580,6 +606,9 @@ const lookCmd = defineCommand({
       return
     }
     out(`LOOK yaw=${Number(r.yaw).toFixed(2)} pitch=${Number(r.pitch).toFixed(2)} locked=${str(r.locked)} hover=${str(r.hover)}`)
+    if (typeof r.hint === 'string' && r.hint) {
+      out(chalk.yellow(`HINT: ${r.hint}`))
+    }
   },
 })
 
@@ -613,7 +642,7 @@ const clickCmd = defineCommand({
       req.z = z
     }
     const r = await clickMouse(req)
-    appendMcLog(gameDir, 'mc.click', { ...req, ok: r.ok === true, screen: r.screen })
+    appendMcLog(gameDir, 'mc.click', { ...req, ok: r.ok === true, screen: r.screen, hint: typeof r.hint === 'string' ? r.hint : null })
     if (r.ok !== true) {
       consola.error(String(r.err ?? JSON.stringify(r)))
       process.exitCode = 1
@@ -624,6 +653,9 @@ const clickCmd = defineCommand({
       return
     }
     out(`CLICK ${str(r.button)} holdTicks=${str(r.holdTicks)} fired=${str(r.fired)} screen=${str(r.screen)} hover=${str(r.hover)}`)
+    if (typeof r.hint === 'string' && r.hint) {
+      out(chalk.yellow(`HINT: ${r.hint}`))
+    }
   },
 })
 
@@ -871,7 +903,7 @@ const VALUE_FLAGS = new Set([
 ])
 
 const CMD_VALUE_FLAGS = new Set(['--timeout', '--cwd'])
-const CMD_BOOL_FLAGS = new Set(['--json', '--help', '-h'])
+const CMD_BOOL_FLAGS = new Set(['--json', '--wait', '--help', '-h'])
 
 export function preprocessArgv(rawArgv: string[]): string[] {
   const args = [...rawArgv]

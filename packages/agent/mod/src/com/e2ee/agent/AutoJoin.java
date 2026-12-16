@@ -120,6 +120,7 @@ final class AutoJoin {
         }
         LaunchSpec spec = resolveBootSpec();
         if (spec == null) {
+            bootAutoJoinDone = true;
             return;
         }
         if (spec.menu) {
@@ -273,6 +274,20 @@ final class AutoJoin {
 
     static boolean isTestWorldName(String name) {
         return name != null && name.regionMatches(true, 0, "TEST_", 0, 5);
+    }
+
+    static boolean hasAutomationBootSignal() {
+        if ("1".equals(System.getenv("E2EE_MENU"))
+            || "1".equals(System.getenv("E2EE_AGENT_AUTOMATION"))) {
+            return true;
+        }
+        String envWorld = System.getenv("E2EE_FORCE_WORLD");
+        if (envWorld != null && !envWorld.trim().isEmpty()) {
+            return true;
+        }
+        File dir = Mc.gameDirSafe();
+        return new File(dir, "e2ee-world.json").isFile()
+            || new File(dir, "e2ee-world.txt").isFile();
     }
 
     static LaunchSpec resolveBootSpec() {

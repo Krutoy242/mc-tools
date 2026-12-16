@@ -1,13 +1,28 @@
 import type { AgentOptions } from './client.ts'
 import { sendCommand } from './client.ts'
 
+export interface AgentBaritoneInfo {
+  loaded    : boolean
+  active    : boolean
+  pathing   : boolean
+  process?  : string | null
+  goal?     : string | null
+  lastEvent?: string | null
+  eventSeq? : number
+  initError?: string
+}
+
 export interface CmdResult {
-  command : string
-  ok      : boolean
-  success?: number
-  output  : string
-  ms      : number
-  perf?   : Record<string, unknown>
+  command  : string
+  ok       : boolean
+  engine?  : 'baritone' | 'server'
+  success? : number
+  output   : string
+  err?     : string
+  hint?    : string
+  baritone?: AgentBaritoneInfo
+  ms       : number
+  perf?    : Record<string, unknown>
 }
 
 export interface AgentPos {
@@ -88,6 +103,7 @@ export interface AgentState {
   world?        : AgentWorldInfo | null
   crafttweaker? : AgentCtInfo | null
   perf?         : Record<string, unknown>
+  baritone?     : AgentBaritoneInfo | null
   inv           : Array<AgentInvSlot | null>
 }
 
@@ -153,10 +169,13 @@ function asPos(v: unknown): AgentPos | null {
 }
 
 /**
- * Run a Minecraft server command through e2ee-agent (`{"cmd":"cmd"}`).
- * Preserves `ok: false` when Minecraft returns command success count 0.
+ * Run a Minecraft server or Baritone command through e2ee-agent (`{"cmd":"cmd"}`).
+ * Preserves `ok: false` when Minecraft or Baritone reports failure.
  */
-export async function execCmd(cmd: string, opts: AgentOptions = {}): Promise<CmdResult> {
+export async function execCmd(
+  cmd: string,
+  opts: AgentOptions & { wait?: boolean } = {}
+): Promise<CmdResult> {
   const command = cmd.startsWith('/') ? cmd : `/${cmd}`
   if (command.trim() === '/') throw new Error('Empty command')
   const t0 = performance.now()
@@ -166,14 +185,77 @@ export async function execCmd(cmd: string, opts: AgentOptions = {}): Promise<Cmd
     { ...opts, timeoutMs: Math.max(timeoutMs + 2000, 15_000) }
   )
   const rawOut = r.output
-  const output = typeof rawOut === 'string' || typeof rawOut === 'number' || typeof rawOut === 'boolean'
+  let output = typeof rawOut === 'string' || typeof rawOut === 'number' || typeof rawOut === 'boolean'
     ? String(rawOut)
     : ''
+  let ok = r.ok === true
+  let err = typeof r.err === 'string' ? r.err : undefined
+  const engine = r.engine === 'baritone' || r.engine === 'server' ? r.engine : undefined
+  let baritone = r.baritone && typeof r.baritone === 'object' ? (r.baritone as AgentBaritoneInfo) : undefined
+
+  if (opts.wait && engine === 'baritone' && ok && baritone?.active !== false) {
+    const initBaritone = baritone
+    const deadline = Date.now() + timeoutMs
+    let consecutiveErrs = 0
+    await new Promise(res => setTimeout(res, Math.min(250, Math.max(0, timeoutMs / 2))))
+    while (Date.now() < deadline) {
+      let s: AgentState | null = null
+      try {
+        s = await state({ host: opts.host, port: opts.port, timeoutMs: Math.min(timeoutMs, 10_000), shot: false })
+        consecutiveErrs = 0
+      }
+      catch (e) {
+        consecutiveErrs++
+        if (consecutiveErrs >= 5) throw e
+        await new Promise(res => setTimeout(res, 250))
+        continue
+      }
+      if (s.syncStalled) {
+        await new Promise(res => setTimeout(res, 250))
+        continue
+      }
+      if (s.baritone) baritone = s.baritone
+      if (
+        !s.inWorld
+        || s.paused
+        || s.screen === 'GuiGameOver'
+        || s.screen === 'GuiConfirmation'
+        || s.screen === 'GuiNotification'
+        || s.screen === 'GuiDisconnected'
+      ) {
+        ok = false
+        err = `Baritone interrupted (inWorld=${s.inWorld}, screen=${s.screen}, paused=${s.paused})`
+        output = output ? `${output}\n${err}` : err
+        break
+      }
+      if (!s.baritone?.active) {
+        const ev = s.baritone?.lastEvent
+        const seqChanged = s.baritone?.eventSeq !== initBaritone?.eventSeq
+        if (ev === 'CALC_FAILED' && (initBaritone?.active || seqChanged)) {
+          ok = false
+          err = `Baritone ended with ${ev}`
+          output = output ? `${output}\n${err}` : err
+        }
+        break
+      }
+      await new Promise(res => setTimeout(res, 250))
+    }
+    if (ok && baritone?.active) {
+      ok = false
+      err = `Timed out waiting for Baritone task after ${timeoutMs}ms`
+      output = output ? `${output}\n${err}` : err
+    }
+  }
+
   return {
     command,
-    ok     : r.ok === true,
+    ok,
+    engine,
     success: typeof r.success === 'number' ? r.success : undefined,
     output,
+    err,
+    hint   : typeof r.hint === 'string' ? r.hint : undefined,
+    baritone,
     ms     : performance.now() - t0,
     perf   : r.perf && typeof r.perf === 'object' ? (r.perf as Record<string, unknown>) : undefined,
   }
@@ -229,6 +311,7 @@ export async function state(opts: AgentOptions & { shot?: boolean } = {}): Promi
     world        : r.world && typeof r.world === 'object' ? (r.world as AgentWorldInfo) : null,
     crafttweaker : r.crafttweaker && typeof r.crafttweaker === 'object' ? (r.crafttweaker as AgentCtInfo) : null,
     perf         : r.perf && typeof r.perf === 'object' ? (r.perf as Record<string, unknown>) : undefined,
+    baritone     : r.baritone && typeof r.baritone === 'object' ? (r.baritone as AgentBaritoneInfo) : undefined,
     inv,
   }
 }

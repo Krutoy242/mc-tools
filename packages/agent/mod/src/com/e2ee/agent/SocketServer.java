@@ -193,6 +193,13 @@ public class SocketServer {
     }
 
     private static final Map<String, Handler> HANDLERS = handlers();
+    private static final java.util.Set<String> READ_ONLY_CMDS =
+        java.util.Collections.unmodifiableSet(new java.util.HashSet<String>(
+            java.util.Arrays.asList(
+                "ping", "state", "perf", "pos", "block", "trace",
+                "nbt", "inv", "winv", "fields", "methods", "regdump",
+                "stackname", "cursorstate", "cursorslot", "shot"
+            )));
 
     private static Map<String, Handler> handlers() {
         Map<String, Handler> m = new HashMap<String, Handler>();
@@ -203,20 +210,13 @@ public class SocketServer {
         m.put("guibtn", req -> Actions.guibtn(rs(req, "label")));
         m.put("fields", req -> Actions.fields(rs(req, "class")));
         m.put("methods", req -> Actions.methods(rs(req, "class")));
-        m.put("use", req -> Actions.use(
-            (int) rn(req, "x"), (int) rn(req, "y"), (int) rn(req, "z")));
         m.put("rawkey", req -> Actions.rawkey(
             (int) rn(req, "code"), rb(req, "down")));
-        m.put("lookdelta", req -> Actions.lookdelta(
-            (float) rn(req, "dx"), (float) rn(req, "dy")));
-        m.put("mousebtn", req -> Actions.mousebtn(
-            (int) rn(req, "button"), rb(req, "down")));
         m.put("close", req -> Actions.close());
         m.put("keybd", req -> Actions.keybd(
             (int) rn(req, "code"), rb(req, "down")));
         m.put("trace", req -> Actions.trace());
         m.put("nopause", req -> Actions.nopause());
-        m.put("tickstate", req -> RawHold.tickState());
         m.put("cursor", req -> Actions.cursor(
             (int) rn(req, "x"), (int) rn(req, "y")));
         m.put("cursordelta", req -> Actions.cursordelta(
@@ -272,6 +272,9 @@ public class SocketServer {
         Handler h = HANDLERS.get(cmd);
         if (h == null) {
             return GSON.toJson(err("unknown cmd"));
+        }
+        if (!READ_ONLY_CMDS.contains(cmd)) {
+            AgentMod.activateAutomation("socket:" + cmd);
         }
         long t0 = System.nanoTime();
         boolean trackPerf = "cmd".equals(cmd) || "zscheck".equals(cmd)

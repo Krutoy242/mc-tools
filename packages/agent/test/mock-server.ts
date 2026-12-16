@@ -5,9 +5,11 @@ import { join } from 'node:path'
 
 import process from 'node:process'
 
+export type MockReply = Record<string, unknown> | ((req: Record<string, unknown>) => Record<string, unknown>)
+
 // Minimal in-test mock of the e2ee-agent socket (line-JSON, one cmd/conn).
 export async function createMockAgent(
-  overrides: Record<string, Record<string, unknown>> = {},
+  overrides: Record<string, MockReply> = {},
   port: number = Number(process.env.E2EE_AGENT_PORT ?? 6499)
 ): Promise<{ port: number, close: () => Promise<void> }> {
   const shotPath = join(tmpdir(), 'screen.png').replace(/\\/g, '/')
@@ -26,15 +28,29 @@ export async function createMockAgent(
         // keep {}
       }
       const cmd = typeof req.cmd === 'string' ? req.cmd : ''
-      let reply: Record<string, unknown> = overrides[cmd] ?? { ok: false, err: 'unknown cmd' }
+      const ov = overrides[cmd]
+      let reply: Record<string, unknown> = typeof ov === 'function' ? ov(req) : ov ?? { ok: false, err: 'unknown cmd' }
       if (!(cmd in overrides)) {
         switch (req.cmd) {
           case 'ping':
             reply = { ok: true }
             break
-          case 'cmd':
-            reply = { ok: true, success: 1, output: `Command ran: ${String(req.text ?? '')}` }
+          case 'cmd': {
+            const text = String(req.text ?? '').trim()
+            if (text.startsWith('/goto') || text.startsWith('/b ')) {
+              reply = {
+                ok      : true,
+                engine  : 'baritone',
+                success : 1,
+                output  : 'Goal: GoalBlock{x=10,y=4,z=20}',
+                baritone: { loaded: true, active: true, pathing: true, process: 'CustomGoalProcess', goal: 'GoalBlock{x=10,y=4,z=20}' },
+              }
+            }
+            else {
+              reply = { ok: true, engine: 'server', success: 1, output: `Command ran: ${String(req.text ?? '')}` }
+            }
             break
+          }
           case 'state':
             reply = {
               ok           : true,
@@ -62,6 +78,7 @@ export async function createMockAgent(
               mouseMode    : 'grabbed',
               notice       : null,
               screenshot   : req.shot === true ? shotPath : null,
+              baritone     : { loaded: true, active: false, pathing: false, process: null, goal: null },
               inv          : [],
             }
             break

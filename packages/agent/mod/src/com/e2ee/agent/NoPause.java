@@ -14,6 +14,11 @@ final class NoPause {
     private static final String F_FLAG = "field_82881_y";
 
     private static int tick;
+    private static volatile boolean pendingApply = false;
+
+    static void requestApply() {
+        pendingApply = true;
+    }
 
     static void apply() {
         try {
@@ -41,7 +46,12 @@ final class NoPause {
 
     @SubscribeEvent
     public void onClientTick(TickEvent.ClientTickEvent e) {
-        if (e.phase != TickEvent.Phase.START) {
+        if (e.phase != TickEvent.Phase.START || !AgentMod.isAutomationActive()) {
+            return;
+        }
+        if (pendingApply) {
+            pendingApply = false;
+            apply();
             return;
         }
         if ((++tick % 100) != 0) {

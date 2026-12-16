@@ -66,6 +66,15 @@ describe('agent cli', () => {
       '5',
       '-hello',
     ])
+    expect(preprocessArgv(['cmd', '/goto', '-10', '4', '-5', '--wait'])).toEqual([
+      'cmd',
+      '--wait',
+      '--',
+      '/goto',
+      '-10',
+      '4',
+      '-5',
+    ])
     expect(preprocessArgv(['zs', 'check', '--no-mixins', '--json'])).toEqual([
       'zs',
       'check',
@@ -267,4 +276,70 @@ describe('agent cli', () => {
     expect(parsed.check).toBeNull()
     expect(process.exitCode).toBeUndefined()
   })
+
+  it('renders BARITONE status, surfaces edge-case hints, and fails cleanly when baritone is absent', async () => {
+    mocks.push(await createMockAgent({
+      click: {
+        ok       : true,
+        button   : 'left',
+        holdTicks: 1,
+        fired    : 2,
+        screen   : 'none',
+        hover    : 'BLOCK (2,4,0) minecraft:dirt',
+        hint     : 'Use Baritone (/mine <block_id> or /sel + /sel cleararea) instead of manual click-mining.',
+      },
+      look: {
+        ok    : true,
+        yaw   : 0,
+        pitch : 0,
+        locked: false,
+        hover : 'MISS',
+        hint  : 'Target is 20.0 blocks away; use Baritone /goto 20 4 0 to navigate there.',
+      },
+    }))
+    const cwd = makeGameDir()
+    const out: string[] = []
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      out.push(String(chunk))
+      return true
+    })
+
+    await runCli(['status', '--cwd', cwd])
+    expect(out.join('')).toContain('BARITONE     : IDLE')
+
+    out.length = 0
+    await runCli(['click', 'left', '--cwd', cwd])
+    expect(out.join('')).toContain('HINT: Use Baritone (/mine')
+
+    out.length = 0
+    await runCli(['look', '20', '4', '0', '--json', '--cwd', cwd])
+    const lookJson = JSON.parse(out.join('')) as { hint?: string }
+    expect(lookJson.hint).toContain('Baritone /goto 20 4 0')
+
+    await Promise.all(mocks.map(async m => m.close()))
+    mocks = []
+    mocks.push(await createMockAgent({
+      cmd: { ok: false, engine: 'baritone', err: 'baritone not loaded' },
+    }))
+    out.length = 0
+    await runCli(['cmd', '/goto', '10', '4', '20', '--cwd', cwd])
+    expect(out.join('')).toContain('baritone not loaded')
+    expect(process.exitCode).toBe(1)
+
+    process.exitCode = undefined
+    await Promise.all(mocks.map(async m => m.close()))
+    mocks = []
+    mocks.push(await createMockAgent({
+      state: {
+        ok      : true,
+        inWorld : false,
+        screen  : 'GuiCustom',
+        inv     : [],
+        baritone: { loaded: false, active: false, pathing: false, initError: 'java.lang.NoSuchMethodError' },
+      },
+    }))
+    out.length = 0
+    await runCli(['status', '--cwd', cwd])
+    expect(out.join('')).toContain('INIT ERROR (java.lang.NoSuchMethodError)')
+  }, 15_000)
 })

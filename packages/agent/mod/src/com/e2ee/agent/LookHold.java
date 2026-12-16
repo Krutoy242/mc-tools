@@ -85,17 +85,6 @@ final class LookHold {
         }
     }
 
-    static synchronized void armDegrees(double dYaw, double dPitch) throws Exception {
-        blockLocked = false;
-        float[] h = head();
-        mult = sensitivityMult();
-        targetYaw = h[0] + dYaw;
-        targetPitch = Math.max(-90.0, Math.min(90.0, h[1] + dPitch));
-        ticks = 0;
-        armed = true;
-        ensureFocus();
-    }
-
     static synchronized void armTargetAngles(double yaw, double pitch) throws Exception {
         blockLocked = false;
         float[] h = head();

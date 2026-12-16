@@ -114,20 +114,25 @@ final class Telemetry {
                 if (stalledNow && !tickStalled) {
                     tickStalled = true;
                     worldReadySinceNanos = 0L;
-                    JsonObject o = new JsonObject();
-                    o.addProperty("screen", cur);
-                    o.addProperty("silentMs", (System.nanoTime() - last) / 1_000_000L);
-                    addPerf(o);
-                    AgentLog.log("tick_stall", o);
-                    lastPerfLogNanos = System.nanoTime();
+                    if (AgentMod.isAutomationActive()) {
+                        JsonObject o = new JsonObject();
+                        o.addProperty("screen", cur);
+                        o.addProperty("silentMs", (System.nanoTime() - last) / 1_000_000L);
+                        addPerf(o);
+                        AgentLog.log("tick_stall", o);
+                        lastPerfLogNanos = System.nanoTime();
+                    }
                 } else if (!stalledNow && tickStalled) {
                     tickStalled = false;
-                    JsonObject o = new JsonObject();
-                    o.addProperty("screen", cur);
-                    addPerf(o);
-                    AgentLog.log("tick_resume", o);
-                    lastPerfLogNanos = System.nanoTime();
-                } else if (lastPerfLogNanos == 0L || System.nanoTime() - lastPerfLogNanos >= 30_000_000_000L) {
+                    if (AgentMod.isAutomationActive()) {
+                        JsonObject o = new JsonObject();
+                        o.addProperty("screen", cur);
+                        addPerf(o);
+                        AgentLog.log("tick_resume", o);
+                        lastPerfLogNanos = System.nanoTime();
+                    }
+                } else if (AgentMod.isAutomationActive()
+                    && (lastPerfLogNanos == 0L || System.nanoTime() - lastPerfLogNanos >= 30_000_000_000L)) {
                     lastPerfLogNanos = System.nanoTime();
                     JsonObject o = new JsonObject();
                     o.addProperty("screen", cur);
@@ -159,8 +164,12 @@ final class Telemetry {
         clientTicks++;
         long now = System.nanoTime();
         lastTickNanos = now;
-        refreshWindowFlags();
         Mc.drainModalQueue();
+        if (!AgentMod.isAutomationActive()) {
+            updateWorldSettleTimer(now, Mc.screenNameSafe());
+            return;
+        }
+        refreshWindowFlags();
         Object screenObj = Mc.currentScreenSafe();
         String cur = simpleClassName(screenObj);
         if (!cur.equals(lastScreen)) {
@@ -273,6 +282,9 @@ final class Telemetry {
 
     @SubscribeEvent
     public void onGuiOpen(GuiOpenEvent e) {
+        if (!AgentMod.isAutomationActive()) {
+            return;
+        }
         Object gui;
         try {
             gui = e.getClass().getMethod("getGui").invoke(e);
@@ -296,6 +308,9 @@ final class Telemetry {
 
     @SubscribeEvent
     public void onInitGui(GuiScreenEvent.InitGuiEvent.Post e) {
+        if (!AgentMod.isAutomationActive()) {
+            return;
+        }
         try {
             Object gui = e.getClass().getMethod("getGui").invoke(e);
             if (gui == null) {
@@ -324,10 +339,16 @@ final class Telemetry {
 
     @SubscribeEvent
     public void onDrawScreen(GuiScreenEvent.DrawScreenEvent.Post e) {
-        lastRenderNanos = System.nanoTime();
-        refreshWindowFlags();
         Mc.drainModalQueue();
-        fulfillPendingShot();
+        lastRenderNanos = System.nanoTime();
+        if (PENDING_SHOT.get() != null) {
+            refreshWindowFlags();
+            fulfillPendingShot();
+        }
+        if (!AgentMod.isAutomationActive()) {
+            return;
+        }
+        refreshWindowFlags();
     }
 
     @SubscribeEvent
@@ -335,10 +356,16 @@ final class Telemetry {
         if (e.phase != TickEvent.Phase.END) {
             return;
         }
-        lastRenderNanos = System.nanoTime();
-        refreshWindowFlags();
         Mc.drainModalQueue();
-        fulfillPendingShot();
+        lastRenderNanos = System.nanoTime();
+        if (PENDING_SHOT.get() != null) {
+            refreshWindowFlags();
+            fulfillPendingShot();
+        }
+        if (!AgentMod.isAutomationActive()) {
+            return;
+        }
+        refreshWindowFlags();
     }
 
     private static void onScreenChanged(String to, List<String> buttons) {
@@ -378,6 +405,9 @@ final class Telemetry {
     }
 
     private static boolean handleStartupQueryGui(GuiOpenEvent e, Object gui) {
+        if (!AgentMod.isAutomationActive()) {
+            return false;
+        }
         try {
             Class<?> notifCls = Class.forName("net.minecraftforge.fml.client.GuiNotification");
             if (!notifCls.isInstance(gui)) {
@@ -597,6 +627,22 @@ final class Telemetry {
         }
     }
 
+    static void refreshWindowFlagsIfDormant(String curScreen) {
+        if (!AgentMod.isAutomationActive() && lastRenderNanos > 0L
+            && !"GuiConfirmation".equals(curScreen) && !"GuiNotification".equals(curScreen)) {
+            try {
+                Mc.sync(new java.util.concurrent.Callable<Void>() {
+                    @Override
+                    public Void call() {
+                        refreshWindowFlags();
+                        return null;
+                    }
+                }, 100L);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     static boolean isMinimized() {
         int[] wh = Mc.displaySizeSafe();
         return !lastVisible || lastIconified || (wh[0] <= 1 && wh[1] <= 1);
@@ -767,11 +813,12 @@ final class Telemetry {
     }
 
     static String requestScreenshot(boolean force) {
-        if (isMinimized()) {
-            return null;
-        }
         String cur = Mc.screenNameSafe();
         if ("GuiConfirmation".equals(cur) || "GuiNotification".equals(cur)) {
+            return null;
+        }
+        refreshWindowFlagsIfDormant(cur);
+        if (isMinimized()) {
             return null;
         }
         long lastR = lastRenderNanos;

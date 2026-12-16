@@ -32,6 +32,9 @@ final class AgentLog {
     }
 
     static synchronized void log(String event, JsonObject fields) {
+        if (!AgentMod.isAutomationActive()) {
+            return;
+        }
         try {
             File file = logFile();
             File parent = file.getParentFile();

@@ -16,9 +16,6 @@ final class Actions {
     private Actions() {
     }
 
-    private static final String M_CHAT = "func_71165_d";
-    private static final String M_KEYSTATE = "func_74510_a";
-    private static final String M_CLICK = "func_187098_a";
     private static final String M_GETITEM = "func_77973_b";
     private static final String M_COUNT = "func_190916_E";
     private static final String M_ISEMPTY = "func_190926_b";
@@ -29,7 +26,6 @@ final class Actions {
     private static final String F_POSY = "field_70163_u";
     private static final String F_POSZ = "field_70161_v";
     private static final String M_GETHEALTH = "func_110143_aJ";
-    private static final String F_CONTROLLER = "field_71442_b";
     private static final String F_OPENCONTAINER = "field_71070_bA";
     private static final String F_WINDOWID = "field_75152_c";
     private static final String F_SLOTS = "field_75151_b";
@@ -203,68 +199,6 @@ final class Actions {
         return o;
     }
 
-    // RAW FIRST: open a block (chest) the way a real player does — turn the
-    // head with raw Mouse deltas, then press RMB as a vanilla button event.
-    // No processRightClickBlock: the client thread + server roundtrip do the
-    // opening, caller polls state/screen.
-    static JsonObject use(final int x, final int y, final int z) throws Exception {
-        return Mc.sync(new Callable<JsonObject>() {
-            @Override
-            @SuppressWarnings({"unchecked", "rawtypes"})
-            public JsonObject call() throws Exception {
-                Object mc = Mc.minecraft();
-                Object p = Mc.player();
-                double px = Mc.d(p, "field_70165_t");
-                double py = Mc.d(p, "field_70163_u");
-                double pz = Mc.d(p, "field_70161_v");
-                double eyeY = py + ((Number) p.getClass().getMethod(
-                    "func_70047_e").invoke(p)).doubleValue();
-                double dx = (x + 0.5) - px;
-                double dy = (y + 0.5) - eyeY;
-                double dz = (z + 0.5) - pz;
-                float wantYaw = (float) (Math.atan2(-dx, dz) * 180.0 / Math.PI);
-                float wantPitch = (float) (-(Math.atan2(
-                    dy, Math.sqrt(dx * dx + dz * dz)) * 180.0 / Math.PI));
-                float curYaw = ((Number) ObfuscationReflectionHelper.getPrivateValue(
-                    (Class) Mc.entityClass(), p, F_YAW)).floatValue();
-                float curPitch = ((Number) ObfuscationReflectionHelper.getPrivateValue(
-                    (Class) Mc.entityClass(), p, F_PITCH)).floatValue();
-                float dYaw = wantYaw - curYaw;
-                while (dYaw > 180.0f) {
-                    dYaw -= 360.0f;
-                }
-                while (dYaw < -180.0f) {
-                    dYaw += 360.0f;
-                }
-                float dPitch = Math.max(-90.0f, Math.min(90.0f, wantPitch)) - curPitch;
-                Object gs = ObfuscationReflectionHelper.getPrivateValue(
-                    (Class) cls("net.minecraft.client.Minecraft"), mc, "field_71474_y");
-                float sens = ((Number) ObfuscationReflectionHelper.getPrivateValue(
-                    (Class) cls("net.minecraft.client.settings.GameSettings"),
-                    gs, "field_74341_c")).floatValue();
-                float f = sens * 0.6f + 0.2f;
-                float mult = f * f * f * 8.0f * 0.15f;
-                Class<?> mouse = inputClass(
-                    "org.lwjgl.input.Mouse", "org.lwjglx.input.Mouse");
-                // Schedule first, arm last: if the inject throws, no armed
-                // turn is left behind to spin the head with no click coming.
-                String how = lookDeltaInject(mouse,
-                    dYaw / mult, -dPitch / mult);
-                // Press lands at +4 ticks (head turned by then), release at
-                // +10: a same-tick down+up would fire along the old ray.
-                RawHold.pressAfter(1, 4);
-                RawHold.releaseAfter(1, 10);
-                LookHold.armDegrees(dYaw, dPitch);
-                String via = mouse.getName() + ":event@+4/+10/" + how;
-                JsonObject o = SocketServer.ok();
-                o.addProperty("via", via);
-                o.addProperty("yaw", wantYaw);
-                o.addProperty("pitch", wantPitch);
-                return o;
-            }
-        }, 15_000L);
-    }
-
     // First of two class names that loads (dual org.lwjgl/org.lwjglx:
     // lwjglxx compat registers under both prefixes depending on the pack).
     static Class<?> inputClass(String a, String b) throws Exception {
@@ -272,6 +206,78 @@ final class Actions {
             return cls(a);
         } catch (ClassNotFoundException e) {
             return cls(b);
+        }
+    }
+
+    private static boolean isMovementKeyCode(int code) {
+        try {
+            Object mc = Mc.minecraft();
+            Object gs = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) cls("net.minecraft.client.Minecraft"), mc, "field_71474_y");
+            Class<?> gsCls = cls("net.minecraft.client.settings.GameSettings");
+            Class<?> kbCls = cls("net.minecraft.client.settings.KeyBinding");
+            String[] fields = new String[] {
+                "field_74351_w", // keyBindForward
+                "field_74368_y", // keyBindBack
+                "field_74370_x", // keyBindLeft
+                "field_74366_z", // keyBindRight
+                "field_151444_V" // keyBindSprint
+            };
+            for (String f : fields) {
+                Object bind = ObfuscationReflectionHelper.getPrivateValue((Class) gsCls, gs, f);
+                int kc = ((Number) ObfuscationReflectionHelper.getPrivateValue(
+                    (Class) kbCls, bind, "field_74512_d")).intValue();
+                if (kc == code) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static void releaseRawKeyOnClientThread(int code) {
+        try {
+            Class<?> kb = cls("net.minecraft.client.settings.KeyBinding");
+            kb.getMethod("func_74510_a", int.class, boolean.class).invoke(null, code, false);
+            Object mc = Mc.minecraft();
+            Object gs = ObfuscationReflectionHelper.getPrivateValue(
+                (Class) cls("net.minecraft.client.Minecraft"), mc, "field_71474_y");
+            Object[] binds = (Object[]) ObfuscationReflectionHelper.getPrivateValue(
+                (Class) cls("net.minecraft.client.settings.GameSettings"), gs, "field_74324_K");
+            for (int i = 0; i < binds.length; i++) {
+                int kc = ((Number) ObfuscationReflectionHelper.getPrivateValue(
+                    (Class) kb, binds[i], "field_74512_d")).intValue();
+                if (kc == code) {
+                    ObfuscationReflectionHelper.setPrivateValue(
+                        (Class) kb, binds[i], Boolean.FALSE, "field_74513_e");
+                    ObfuscationReflectionHelper.setPrivateValue(
+                        (Class) kb, binds[i], Integer.valueOf(0), "field_151474_i");
+                    break;
+                }
+            }
+            if (code >= 0) {
+                Class<?> lwjgl = inputClass("org.lwjgl.input.Keyboard", "org.lwjglx.input.Keyboard");
+                lwjgl.getMethod("addKeyEvent", int.class, boolean.class).invoke(null, code, false);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void releaseMouseButtonOnClientThread(int button) {
+        try {
+            Class<?> mouse = inputClass("org.lwjgl.input.Mouse", "org.lwjglx.input.Mouse");
+            try {
+                Method add = mouse.getDeclaredMethod("addButtonEvent", int.class, boolean.class);
+                add.setAccessible(true);
+                add.invoke(null, button, false);
+            } catch (NoSuchMethodException e) {
+                java.lang.reflect.Field fb = mouse.getDeclaredField("buttons");
+                fb.setAccessible(true);
+                java.nio.ByteBuffer buf = (java.nio.ByteBuffer) fb.get(null);
+                buf.put(button, (byte) 0);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -354,26 +360,11 @@ final class Actions {
                     via = "err:" + e.getMessage();
                 }
                 o.addProperty("via", via);
-                return o;
-            }
-        }, 15_000L);
-    }
-
-    // Relative mouse look: one-shot event-path inject plus a closed-loop
-    // tick repeater (LookHold) that drives the live head to the degree
-    // target no matter how many frame polls wipe the accumulators.
-    static JsonObject lookdelta(final float dx, final float dy) throws Exception {
-        return Mc.sync(new Callable<JsonObject>() {
-            @Override
-            public JsonObject call() throws Exception {
-                Class<?> mouse = inputClass(
-                    "org.lwjgl.input.Mouse", "org.lwjglx.input.Mouse");
-                LookHold.ensureFocus();
-                float mult = LookHold.sensitivityMult();
-                LookHold.armDegrees(dx * mult, -dy * mult);
-                String via = lookDeltaInject(mouse, dx, dy);
-                JsonObject o = SocketServer.ok();
-                o.addProperty("via", via + "+closedloop");
+                if (down && BaritoneBridge.isLoaded() && "none".equals(Mc.screenNameSafe())
+                    && isMovementKeyCode(code)) {
+                    o.addProperty("hint",
+                        "Use Baritone via /goto <x> <y> <z> (or /thisway, /axis, /tunnel) instead of raw movement keys.");
+                }
                 return o;
             }
         }, 15_000L);
@@ -427,35 +418,6 @@ final class Actions {
         return via;
     }
 
-    // Raw mouse button state (0 = left/attack, 1 = right/use).
-    // Event path first: vanilla clicks come from Mouse.next() events, the
-    // buttons buffer only feeds isButtonDown. Buffer write is the fallback.
-    static JsonObject mousebtn(final int button, final boolean down) throws Exception {
-        return Mc.sync(new Callable<JsonObject>() {
-            @Override
-            public JsonObject call() throws Exception {
-                Class<?> mouse = inputClass(
-                    "org.lwjgl.input.Mouse", "org.lwjglx.input.Mouse");
-                String via = mouse.getName() + ":event";
-                try {
-                    Method add = mouse.getDeclaredMethod(
-                        "addButtonEvent", int.class, boolean.class);
-                    add.setAccessible(true);
-                    add.invoke(null, button, down);
-                } catch (NoSuchMethodException e) {
-                    java.lang.reflect.Field fb = mouse.getDeclaredField("buttons");
-                    fb.setAccessible(true);
-                    java.nio.ByteBuffer buf = (java.nio.ByteBuffer) fb.get(null);
-                    buf.put(button, (byte) (down ? 1 : 0));
-                    via = mouse.getName() + ":buffer";
-                }
-                JsonObject o = SocketServer.ok();
-                o.addProperty("via", via);
-                return o;
-            }
-        }, 15_000L);
-    }
-
     // Dump the currently open container: windowId + every slot.
     // (Sorter work reads chest contents through this; inv covers only the
     // player inventory.) Null per empty slot, else id/n/dmg.
@@ -495,8 +457,8 @@ final class Actions {
 
     static JsonObject shot(final boolean tempOnly) throws Exception {
         if (tempOnly) {
+            String path = Telemetry.requestScreenshot(true);
             boolean minimized = Telemetry.isMinimized();
-            String path = minimized ? null : Telemetry.requestScreenshot(true);
             JsonObject o = SocketServer.ok();
             o.addProperty("minimized", minimized);
             if (path != null) {
@@ -977,12 +939,38 @@ final class Actions {
     }
 
     static JsonObject cmd(final String text, final long rawTimeoutMs) throws Exception {
+        final String stripped = (text == null ? "" : text).trim();
+        final String command = stripped.startsWith("/") ? stripped.substring(1).trim() : stripped;
+        if (command.isEmpty()) {
+            return SocketServer.err("empty command");
+        }
+        String[] split = command.split("\\s+", 2);
+        final String verb = split[0].toLowerCase(java.util.Locale.ROOT);
+        final String rest = split.length > 1 ? split[1].trim() : "";
+
+        if ("b".equals(verb) || "baritone".equals(verb)) {
+            return BaritoneBridge.execute(rest.isEmpty() ? "modified" : rest);
+        }
+
         Object mc = Mc.minecraft();
         final Object server = integratedServer(mc);
+        if (server == null && !Mc.isInWorldSafe()) {
+            return SocketServer.err("no world");
+        }
+        final boolean baritoneLoaded = BaritoneBridge.isLoaded();
+        if (baritoneLoaded && BaritoneBridge.hasCommand(verb)) {
+            if ("stop".equals(verb) || server == null || !serverHasCommand(server, verb)) {
+                return BaritoneBridge.execute(command);
+            }
+        } else if (!baritoneLoaded && BaritoneBridge.isKnownBaritoneVerb(verb)) {
+            if ("stop".equals(verb) || server == null || !serverHasCommand(server, verb)) {
+                return BaritoneBridge.execute(command);
+            }
+        }
+
         if (server == null) {
             return SocketServer.err("no world");
         }
-        final String command = text.startsWith("/") ? text.substring(1) : text;
         final StringBuffer out = new StringBuffer();
         long timeoutMs = rawTimeoutMs <= 0 ? 60_000L : Math.max(1000L, Math.min(300_000L, rawTimeoutMs));
         int result = Mc.syncServer(server, new Callable<Integer>() {
@@ -1011,12 +999,30 @@ final class Actions {
             s = s.substring(0, s.length() - 1);
         }
         JsonObject o = SocketServer.ok();
+        o.addProperty("engine", "server");
         o.addProperty("success", result);
         o.addProperty("output", s);
         if (!ok) {
             o.addProperty("ok", false);
         }
         return o;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean serverHasCommand(final Object server, final String verb) throws Exception {
+        if (Mc.isGamePausedSafe()) {
+            throw new IllegalStateException(
+                "game is paused (GuiIngameMenu) — unpause with nopause or close the pause menu first");
+        }
+        return Boolean.TRUE.equals(Mc.syncServer(server, new Callable<Boolean>() {
+            @Override
+            public Boolean call() throws Exception {
+                Object mgr = commandManager(server);
+                java.util.Map<String, ?> map = (java.util.Map<String, ?>) mgr.getClass()
+                    .getMethod("func_71555_a").invoke(mgr);
+                return Boolean.valueOf(map != null && map.containsKey(verb));
+            }
+        }, 5000L));
     }
 
     private static Object integratedServer(Object mc) throws Exception {
@@ -1046,7 +1052,7 @@ final class Actions {
             .getConstructor(String.class).newInstance(s);
     }
 
-    private static String unformatted(Object comp) {
+    static String unformatted(Object comp) {
         try {
             try {
                 // getUnformattedText (stable_39); plain text, no section signs.
@@ -1411,6 +1417,8 @@ final class Actions {
                             arr.add(slotJson(main.get(i)));
                         }
                         w.add("inv", arr);
+                        Telemetry.refreshWindowFlags();
+                        w.add("baritone", BaritoneBridge.statusJson());
                         return w;
                     }
                 }, 400L);
@@ -1418,6 +1426,14 @@ final class Actions {
                 o.add("player", worldData.get("player"));
                 o.add("world", worldData.get("world"));
                 o.add("inv", worldData.get("inv"));
+                o.add("baritone", worldData.get("baritone"));
+                boolean freshMin = Telemetry.isMinimized();
+                boolean freshGrab = Telemetry.isMouseGrabbed();
+                o.addProperty("minimized", freshMin);
+                o.addProperty("focused", Telemetry.isFocused());
+                o.addProperty("mouseGrabbed", freshGrab);
+                o.addProperty("mouseMode", freshGrab ? "grabbed" : "free");
+                o.addProperty("gameplay", Telemetry.gameplayState(screen, inWorld, paused, freshMin, ticking));
                 return o;
             } catch (Throwable syncErr) {
                 o.addProperty("syncStalled", true);
@@ -1429,6 +1445,20 @@ final class Actions {
         o.add("player", JsonNull.INSTANCE);
         o.add("world", JsonNull.INSTANCE);
         o.add("inv", new JsonArray());
+        o.add("baritone", BaritoneBridge.cachedOrInertStatusJson());
+        if (!inWorld) {
+            Telemetry.refreshWindowFlagsIfDormant(screen);
+            try {
+                boolean freshMin = Telemetry.isMinimized();
+                boolean freshGrab = Telemetry.isMouseGrabbed();
+                o.addProperty("minimized", freshMin);
+                o.addProperty("focused", Telemetry.isFocused());
+                o.addProperty("mouseGrabbed", freshGrab);
+                o.addProperty("mouseMode", freshGrab ? "grabbed" : "free");
+                o.addProperty("gameplay", Telemetry.gameplayState(screen, inWorld, paused, freshMin, ticking));
+            } catch (Throwable ignored) {
+            }
+        }
         return o;
     }
 
@@ -1512,10 +1542,39 @@ final class Actions {
                     o.addProperty("y", ry);
                     o.addProperty("z", rz);
                 }
+                if (BaritoneBridge.isLoaded()) {
+                    if (BaritoneBridge.isActiveSafe()) {
+                        o.addProperty("hint",
+                            "Baritone is currently active; use /stop (or /pause) before manual look so camera control does not conflict.");
+                    } else if (hasCoords && !lock) {
+                        double dist = eyeDistanceTo(rx, ry, rz);
+                        if (dist > 6.0) {
+                            o.addProperty("hint", String.format(java.util.Locale.ROOT,
+                                "Target is %.1f blocks away; use Baritone /goto %d %d %d to navigate there.",
+                                dist, (int) Math.floor(rx), (int) Math.floor(ry), (int) Math.floor(rz)));
+                        }
+                    }
+                }
                 o.addProperty("hover", RawHold.mopLast);
                 return o;
             }
         }, 15_000L);
+    }
+
+    private static double eyeDistanceTo(double tx, double ty, double tz) {
+        try {
+            Object p = Mc.player();
+            double px = Mc.d(p, F_POSX);
+            double py = Mc.d(p, F_POSY);
+            double pz = Mc.d(p, F_POSZ);
+            double eyeY = py + ((Number) p.getClass().getMethod("func_70047_e").invoke(p)).doubleValue();
+            double dx = tx - px;
+            double dy = ty - eyeY;
+            double dz = tz - pz;
+            return Math.sqrt(dx * dx + dy * dy + dz * dz);
+        } catch (Throwable ignored) {
+            return 0.0;
+        }
     }
 
     static JsonObject lookunlock() throws Exception {
@@ -1546,6 +1605,14 @@ final class Actions {
             && req.has("y") && !req.get("y").isJsonNull()
             && req.has("z") && !req.get("z").isJsonNull();
 
+        final double[] off = faceOffsets(SocketServer.rs(req, "face"));
+        final double targetX = hasCoords ? SocketServer.rn(req, "x") + off[0] : 0;
+        final double targetY = hasCoords ? SocketServer.rn(req, "y") + off[1] : 0;
+        final double targetZ = hasCoords ? SocketServer.rn(req, "z") + off[2] : 0;
+        final int blockX = hasCoords ? (int) Math.floor(SocketServer.rn(req, "x")) : 0;
+        final int blockY = hasCoords ? (int) Math.floor(SocketServer.rn(req, "y")) : 0;
+        final int blockZ = hasCoords ? (int) Math.floor(SocketServer.rn(req, "z")) : 0;
+
         int aimDelay = 1;
         if (hasCoords) {
             look(req);
@@ -1554,6 +1621,7 @@ final class Actions {
             aimDelay = 2; // let keyBindSneak apply 1 tick before button press
         }
 
+        final ClickPreSnap pre = BaritoneBridge.isLoaded() ? snapshotPreClick() : null;
         final int firedBefore = RawHold.fired.get();
         long waitMs = Math.max(5000L, (aimDelay + holdTicks) * 75L + 2000L);
         boolean completed = RawHold.performClick(btn, aimDelay, holdTicks, sneak, waitMs);
@@ -1562,12 +1630,20 @@ final class Actions {
             @Override
             public JsonObject call() {
                 RawHold.refreshMouseOver();
+                String screen = Mc.screenNameSafe();
                 JsonObject o = SocketServer.ok();
                 o.addProperty("button", btn == 0 ? "left" : "right");
                 o.addProperty("holdTicks", holdTicks);
                 o.addProperty("fired", Math.max(0, RawHold.fired.get() - firedBefore));
-                o.addProperty("screen", Mc.screenNameSafe());
+                o.addProperty("screen", screen);
                 o.addProperty("hover", RawHold.mopLast);
+                if (pre != null) {
+                    String hint = computeClickHint(
+                        pre, btn, sneak, hasCoords, targetX, targetY, targetZ, blockX, blockY, blockZ, screen);
+                    if (hint != null) {
+                        o.addProperty("hint", hint);
+                    }
+                }
                 return o;
             }
         }, 15_000L);
@@ -1576,6 +1652,121 @@ final class Actions {
             post.addProperty("err", "click timed out waiting for client tick");
         }
         return post;
+    }
+
+    private static final class ClickPreSnap {
+        boolean baritoneActive;
+        String screen;
+        boolean mopIsBlock;
+        Object adjPos;
+        Object adjBlockBefore;
+        boolean hasTe;
+        boolean holdingItemBlock;
+        int heldCount;
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static ClickPreSnap snapshotPreClick() {
+        try {
+            return Mc.sync(new Callable<ClickPreSnap>() {
+                @Override
+                public ClickPreSnap call() {
+                    ClickPreSnap snap = new ClickPreSnap();
+                    snap.baritoneActive = BaritoneBridge.isActiveSafe();
+                    snap.screen = Mc.screenNameSafe();
+                    try {
+                        RawHold.refreshMouseOver();
+                        Object mc = Mc.minecraft();
+                        Object mop = ObfuscationReflectionHelper.getPrivateValue(
+                            (Class) cls("net.minecraft.client.Minecraft"), mc, "field_71476_x");
+                        Object world = ObfuscationReflectionHelper.getPrivateValue(
+                            (Class) cls("net.minecraft.client.Minecraft"), mc, "field_71441_e");
+                        if (mop != null && world != null) {
+                            Object type = mop.getClass().getField("field_72313_a").get(mop);
+                            if (String.valueOf(type).contains("BLOCK")) {
+                                snap.mopIsBlock = true;
+                                Object bp = mop.getClass().getMethod("func_178782_a").invoke(mop);
+                                snap.hasTe = world.getClass().getMethod(
+                                    "func_175625_s", cls("net.minecraft.util.math.BlockPos")).invoke(world, bp) != null;
+                                Object side = mop.getClass().getField("field_178784_b").get(mop);
+                                if (side != null) {
+                                    snap.adjPos = bp.getClass().getMethod("func_177972_a", side.getClass()).invoke(bp, side);
+                                    Object st = world.getClass().getMethod(
+                                        "func_180495_p", cls("net.minecraft.util.math.BlockPos")).invoke(world, snap.adjPos);
+                                    snap.adjBlockBefore = st.getClass().getMethod("func_177230_c").invoke(st);
+                                }
+                            }
+                        }
+                        Object player = Mc.player();
+                        Object held = player.getClass().getMethod("func_184614_ca").invoke(player);
+                        if (held != null && !Boolean.TRUE.equals(held.getClass().getMethod(M_ISEMPTY).invoke(held))) {
+                            Object item = held.getClass().getMethod(M_GETITEM).invoke(held);
+                            snap.holdingItemBlock = cls("net.minecraft.item.ItemBlock").isInstance(item);
+                            snap.heldCount = ((Number) held.getClass().getMethod(M_COUNT).invoke(held)).intValue();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    return snap;
+                }
+            }, 5000L);
+        } catch (Throwable ignored) {
+            return new ClickPreSnap();
+        }
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static String computeClickHint(
+            ClickPreSnap pre, int btn, boolean sneak, boolean hasCoords,
+            double targetX, double targetY, double targetZ,
+            int blockX, int blockY, int blockZ, String postScreen) {
+        try {
+            if (pre.baritoneActive) {
+                return "Baritone is currently active; use /stop (or /pause) before manual click so controls do not conflict.";
+            }
+            if (hasCoords) {
+                double dist = eyeDistanceTo(targetX, targetY, targetZ);
+                if (dist > 4.5) {
+                    return String.format(java.util.Locale.ROOT,
+                        "Target is %.1f blocks away (out of reach); use Baritone /goto %d %d %d first.",
+                        dist, blockX, blockY, blockZ);
+                }
+            }
+            if (!"none".equals(pre.screen) || !"none".equals(postScreen) || !pre.mopIsBlock) {
+                return null;
+            }
+            if (btn == 0 && !pre.hasTe) {
+                return "Use Baritone (/mine <block_id> or /sel + /sel cleararea) instead of manual click-mining.";
+            }
+            if (btn == 1 && !sneak && !pre.hasTe && pre.holdingItemBlock) {
+                boolean placed = false;
+                Object player = Mc.player();
+                Object held = player.getClass().getMethod("func_184614_ca").invoke(player);
+                int postCount = 0;
+                if (held != null && !Boolean.TRUE.equals(held.getClass().getMethod(M_ISEMPTY).invoke(held))) {
+                    postCount = ((Number) held.getClass().getMethod(M_COUNT).invoke(held)).intValue();
+                }
+                if (postCount < pre.heldCount) {
+                    placed = true;
+                } else if (pre.adjPos != null) {
+                    Object mc = Mc.minecraft();
+                    Object world = ObfuscationReflectionHelper.getPrivateValue(
+                        (Class) cls("net.minecraft.client.Minecraft"), mc, "field_71441_e");
+                    if (world != null) {
+                        Object st = world.getClass().getMethod(
+                            "func_180495_p", cls("net.minecraft.util.math.BlockPos")).invoke(world, pre.adjPos);
+                        Object adjAfter = st.getClass().getMethod("func_177230_c").invoke(st);
+                        if (adjAfter != pre.adjBlockBefore) {
+                            placed = true;
+                        }
+                    }
+                }
+                if (placed) {
+                    return "Use Baritone (/build or /sel) for block placement instead of manual clicking.";
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     static JsonObject nbt(final JsonObject req) throws Exception {

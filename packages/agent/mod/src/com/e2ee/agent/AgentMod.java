@@ -23,6 +23,27 @@ public class AgentMod {
     public static final long BOOT_AT_MS = System.currentTimeMillis();
 
     public static Logger LOG;
+    private static volatile boolean automationActive = false;
+
+    static boolean isAutomationActive() {
+        return automationActive;
+    }
+
+    static void activateAutomation(final String reason) {
+        if (automationActive) {
+            return;
+        }
+        synchronized (AgentMod.class) {
+            if (automationActive) {
+                return;
+            }
+            automationActive = true;
+        }
+        Telemetry.startWatchdog();
+        AgentLog.logMsg("boot", "version", VERSION);
+        AgentLog.logMsg("automation_active", "reason", reason != null ? reason : "unknown");
+        NoPause.requestApply();
+    }
 
     @SidedProxy(
         clientSide = "com.e2ee.agent.ClientProxy",

@@ -24,7 +24,7 @@ Every package is usable both as a library (`src/index.ts`) and as a CLI
 | `@mctools/reducer` | npm | Toggle Minecraft mods + restart/monitor the game. Interactive Ink TUI **and** non-interactive CLI, including automated `binary` search driven by a user `conditions.{ts,mjs,js}` file. React never loads in CLI mode |
 | `@mctools/source` | npm | Locate a mod's source code — clone from CurseForge/GitHub metadata, or decompile the jar |
 | `@mctools/zsfind` | npm | Look up ZenScript classes, fields and method signatures in CraftTweaker `.dzs` dumps |
-| `@mctools/agent` | **never** | Companion Forge mod (`e2ee-agent`, `mod/`) + socket client & `mctools-agent` (`pnpm mc`) CLI for live Minecraft control, NBT, reset, gaze lock, and ZenUtils validation |
+| `@mctools/agent` | **never** | Companion Forge mod (`e2ee-agent`, `mod/`) + socket client & `mctools-agent` (`pnpm mc`) CLI for Baritone `/` routing, live inspection, NBT, reset, gaze lock, ZenUtils validation, and zero-footprint manual play |
 | `@mctools/utils` | **never** | Shared utilities — bundled-only: `private`, inlined into consumers, never published |
 | `mc-tools-vscode` | VS Code Marketplace (`vsce`) | "MC Tools: Modpack Dev Assistant" — `private` on npm. Unscoped because `vsce` rejects scoped names |
 

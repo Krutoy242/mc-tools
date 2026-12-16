@@ -1,5 +1,6 @@
 export { type AgentOptions, agentPort, DEFAULT_PORT, sendCommand, waitForAgent } from './client.ts'
 export {
+  type AgentBaritoneInfo,
   type AgentCtInfo,
   type AgentInvSlot,
   type AgentPlayerInfo,

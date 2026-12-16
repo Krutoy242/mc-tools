@@ -105,32 +105,42 @@ final class RawHold {
         new java.util.concurrent.atomic.AtomicInteger(0);
     static String mopLast = "never";
 
-    static com.google.gson.JsonObject tickState() {
-        com.google.gson.JsonObject o = SocketServer.ok();
-        o.addProperty("pending", PENDING.size());
-        o.addProperty("fired", fired.get());
-        o.addProperty("mop", mopLast);
-        return o;
-    }
-
     static void clearAll() {
+        final java.util.List<Integer> releaseButtons = new java.util.ArrayList<Integer>();
+        final java.util.List<Integer> releaseKeys = new java.util.ArrayList<Integer>();
         PendingEvent ev;
         while ((ev = PENDING.poll()) != null) {
+            if (!ev.down && ev.button >= 0 && !releaseButtons.contains(Integer.valueOf(ev.button))) {
+                releaseButtons.add(Integer.valueOf(ev.button));
+            }
+            if (ev.holdKeyCode != Integer.MIN_VALUE && !releaseKeys.contains(Integer.valueOf(ev.holdKeyCode))) {
+                releaseKeys.add(Integer.valueOf(ev.holdKeyCode));
+            }
+            if (ev.sneakKeyCode != Integer.MIN_VALUE && !releaseKeys.contains(Integer.valueOf(ev.sneakKeyCode))) {
+                releaseKeys.add(Integer.valueOf(ev.sneakKeyCode));
+            }
             if (ev.latch != null) {
                 ev.latch.countDown();
             }
         }
         if (!HELD.isEmpty()) {
-            final Integer[] codes = HELD.toArray(new Integer[HELD.size()]);
+            for (Integer c : HELD) {
+                if (!releaseKeys.contains(c)) {
+                    releaseKeys.add(c);
+                }
+            }
             HELD.clear();
+        }
+        if (!releaseKeys.isEmpty() || !releaseButtons.isEmpty()) {
             try {
                 Mc.sync(new java.util.concurrent.Callable<Void>() {
                     @Override
-                    public Void call() throws Exception {
-                        Class<?> kb = Class.forName("net.minecraft.client.settings.KeyBinding");
-                        Method setKb = kb.getMethod(M_KEYSTATE, int.class, boolean.class);
-                        for (int i = 0; i < codes.length; i++) {
-                            setKb.invoke(null, codes[i].intValue(), false);
+                    public Void call() {
+                        for (int i = 0; i < releaseKeys.size(); i++) {
+                            Actions.releaseRawKeyOnClientThread(releaseKeys.get(i).intValue());
+                        }
+                        for (int i = 0; i < releaseButtons.size(); i++) {
+                            Actions.releaseMouseButtonOnClientThread(releaseButtons.get(i).intValue());
                         }
                         return null;
                     }

@@ -1,8 +1,9 @@
 # e2ee-agent — Forge companion-mod: outside AI drives the client player
 
 Localhost TCP bridge (line-delimited JSON). No second bot, no FML handshake
-games, no per-action ZS handlers. Baritone stays as legs until direct
-movement lands here.
+games, no per-action ZS handlers. Baritone handles navigation, mining, building,
+and pathing directly via `/` commands in `pnpm mc cmd`; `e2ee-agent` stays
+silent during manual play unless an automation boot signal or socket command arrives.
 
 ## Layout
 
@@ -18,9 +19,12 @@ movement lands here.
 
 The control machine usually has another window focused, and vanilla reopens
 the pause menu within a tick of every close while `pauseOnLostFocus` (F3+P)
-is true — silently eating movement and clicks. The mod therefore enforces
-`pauseOnLostFocus=false` on boot and re-asserts it every 100 client ticks
-(see `NoPause.java`; `nopause` remains as manual first aid). Tests must still
+is true — silently eating movement and clicks. Once automation activates
+(boot handoff signal or a mutating socket command), the mod enforces
+`pauseOnLostFocus=false` and re-asserts it every 100 client ticks
+(see `NoPause.java`; `nopause` remains as manual first aid). During manual
+play without automation, `NoPause`, `AgentLog`, and `Telemetry` GUI hooks stay
+dormant so `pauseOnLostFocus` and logs are untouched. Tests must still
 treat `screen` as advisory: check it is `none` right before any
 movement/click sequence.
 
@@ -56,17 +60,13 @@ All live client automation goes directly through `e2ee-agent` (`pnpm mc ...`) �
 |---|---|
 | `{"cmd":"ping"}` | `{"ok":true}` |
 | `{"cmd":"pos"}` | `x,y,z,yaw,pitch,health,screen` |
-| `{"cmd":"use","x":..,"y":..,"z":..}` | RAW open: aim head via `lookdelta` + RMB `mousebtn` event (poll `state`) |
 | `{"cmd":"guibtn","label":"Respawn"}` | clicks first button containing label (death/main-menu driver) |
 | `{"cmd":"block","x":..,"y":..,"z":..}` | client-side block id |
 | `{"cmd":"fields","class":".."}` | runtime (SRG) field names+types of any class |
-| `{"cmd":"rawkey","code":17,"down":true}` | held raw key at LWJGL code level (tick-persistent; drives real movement) |
-| `{"cmd":"lookdelta","dx":..,"dy":..}` | relative mouse look via raw Mouse accumulators |
-| `{"cmd":"mousebtn","button":0,"down":true}` | raw mouse button: event injection first (`addButtonEvent`), buffer fallback |
+| `{"cmd":"rawkey","code":17,"down":true}` | held raw key at LWJGL code level (edge-case binds; hints Baritone on movement keys) |
 | `{"cmd":"close"}` | close any open GuiScreen (`closeScreen` + `displayGuiScreen(null)`) |
 | `{"cmd":"keybd","code":1,"down":true}` | raw Keyboard-queue event for GUI keys (Esc=1) — what `rawkey` can't reach |
 | `{"cmd":"trace"}` | motion + air gap (`dy` 1 = standing) + ground id + head yaw/pitch + own `hover` raycast hit |
-| `{"cmd":"tickstate"}` | tick-queue depth + fired click count + last vanilla raycast (proves press timing) |
 | `{"cmd":"methods","class":".."}` | declared method names+params of any class (runtime API probe) |
 | `{"cmd":"cursor","x":..,"y":..}` | bot cursor to scaled GUI coords + show (never moves the OS mouse) |
 | `{"cmd":"cursordelta","dx":..,"dy":..}` | nudge bot cursor, show |
@@ -79,11 +79,11 @@ All live client automation goes directly through `e2ee-agent` (`pnpm mc ...`) �
 | `{"cmd":"shot","temp":true}` | window screenshot: capture PNG into `<gameDir>/.cache/e2ee-agent/screen.png` (or base64 if `temp:false`) |
 | `{"cmd":"regdump"}` | `Item.REGISTRY` keys: `count` + sorted `ids` |
 | `{"cmd":"stackname","slot":0}` | player-inv slot display name: `id,name,n` |
-| `{"cmd":"cmd","text":"/time query daytime","timeoutMs":60000}` | server command on player's integrated-server world (`ok` = success count > 0, `success`, captured `output`) |
-| `{"cmd":"state","shot":false}` | enriched lock-free snapshot: `version`, `bootId`, `uptimeMs`, `playerReady`, `worldSettleMs`, `world`, `player`, `crafttweaker`, `pos`, `screen`, `inv` |
+| `{"cmd":"cmd","text":"/time query daytime","timeoutMs":60000}` | server or Baritone `/` command (`engine: "server" | "baritone"`, `/b` or `/baritone` explicit namespace, captured `output`) |
+| `{"cmd":"state","shot":false}` | enriched lock-free snapshot: `version`, `bootId`, `uptimeMs`, `playerReady`, `worldSettleMs`, `lookLocked`, `baritone`, `world`, `player`, `crafttweaker`, `pos`, `screen`, `inv` |
 | `{"cmd":"join","world":"TEST_E2EE_FLAT","recreate":true}` | load/switch or recreate world on client thread without JVM restart |
-| `{"cmd":"look","x":2,"y":4,"z":0,"lock":true}` | aim gaze via Mouse deltas / headless turn fallback; `"lock":true` tracks target every tick (`lookunlock` clears) |
-| `{"cmd":"click","button":"right","x":2,"y":4,"z":0,"holdTicks":1,"sneak":false}` | genuine LWJGL click with optional aim, `holdTicks`, and `sneak` |
+| `{"cmd":"look","x":2,"y":4,"z":0,"lock":true}` | aim gaze via Mouse deltas / headless turn fallback; `"lock":true` tracks target every tick (`lookunlock` clears; hints Baritone when far or active) |
+| `{"cmd":"click","button":"right","x":2,"y":4,"z":0,"holdTicks":1,"sneak":false}` | genuine LWJGL click with optional aim, `holdTicks`, and `sneak` (edge-case TileEntities/wrenches/items; hints Baritone on mining/building/out-of-reach) |
 | `{"cmd":"nbt","kind":"block|entity|item"}` | inspect server-authoritative SNBT + JSON for blocks, entities, or items |
 | `{"cmd":"inv"}` / `"give"` / `"take"` | query inventory or give/take items with compact `items` snapshot logging |
 | `{"cmd":"reset","radius":32}` | fast in-place flat arena reset (`recreate:true` for full save wipe + rejoin) |
