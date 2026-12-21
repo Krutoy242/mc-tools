@@ -51,9 +51,8 @@ export class Lang {
   }
 
   public set(key: string, text: string | string[]) {
-    // Escape every lone `%` so Java `String.format` does not treat it as a placeholder.
-    // Lookarounds are required: a `%` preceded by another `%` is already escaped.
-    const escapePercent = (s: string) => s.replace(/(?<!%)%(?!%)/g, '%%')
+    // Escape every odd-length `%` run so Java `String.format` does not treat a lone `%` as a placeholder.
+    const escapePercent = (s: string) => s.replace(/%+/g, match => match.length % 2 === 1 ? `${match}%` : match)
     const value = Array.isArray(text) ? text.join('\\n') : text
     // `save()` writes one line per entry, so a real line break has to become `\n`
     const unbroken = value.replace(/\r?\n/g, '\\n')

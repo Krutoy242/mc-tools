@@ -74,12 +74,12 @@ describe('lang', () => {
     expect(new Lang('owner').get('key.a')).toBe('A')
   })
 
-  it('escapes a lone % once and leaves an escaped %% alone', () => {
+  it('escapes odd-length % runs and leaves even-length runs alone', () => {
     const lang = new Lang('owner')
-    lang.set('key.pct', 'Deals 100% damage, already 5%% escaped')
+    lang.set('key.pct', 'Deals 100% damage, already 5%% escaped, triple %%% -> %%%%')
     lang.save()
     expect(readFileSync('resources/owner/lang/en_us.lang', 'utf8')).toContain(
-      'key.pct=Deals 100%% damage, already 5%% escaped'
+      'key.pct=Deals 100%% damage, already 5%% escaped, triple %%%% -> %%%%'
     )
   })
 
