@@ -53,7 +53,7 @@ export function makeNoRedundantReturnCastRule(): Rule.RuleModule {
       },
     },
     create(context) {
-      const source = context.getSourceCode()
+      const source = context.sourceCode
       const funcStack: any[] = []
 
       return {

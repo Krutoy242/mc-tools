@@ -78,7 +78,7 @@ function parseBoolArg(v: unknown, fallback: boolean): boolean {
 
 function parseNum(raw: unknown, label: string): number {
   const n = Number(raw)
-  if (!Number.isFinite(n)) throw new Error(`Invalid number for ${label}: ${String(raw)}`)
+  if (!Number.isFinite(n)) throw new TypeError(`Invalid number for ${label}: ${String(raw)}`)
   return n
 }
 

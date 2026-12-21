@@ -3,7 +3,7 @@
 import type { JarMeta, JarMetaLoader } from '../../jarMeta.js'
 import type { Mod } from '../../Mod.js'
 import { Box, Text } from 'ink'
-import React, { useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Panel } from '../layout/Panel.js'
 import { useTheme } from '../ThemeContext.js'
 import { ModIdenticon } from './ModIdenticon.js'

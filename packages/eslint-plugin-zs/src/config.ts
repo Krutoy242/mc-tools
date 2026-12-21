@@ -135,6 +135,7 @@ export async function defineMctoolsConfig(
       'style/no-multi-spaces'        : 'off',
       'style/type-annotation-spacing': 'off',
       'antfu/if-newline'             : 'off',
+      'antfu/reasonable-newline'     : 'off',
       'style/comma-dangle'           : [
         'error',
         {

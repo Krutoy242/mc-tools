@@ -1,5 +1,4 @@
 import { Box, Text } from 'ink'
-import React from 'react'
 import { useTerminalSize } from '../hooks/useTerminalSize.js'
 import { useTheme } from '../ThemeContext.js'
 

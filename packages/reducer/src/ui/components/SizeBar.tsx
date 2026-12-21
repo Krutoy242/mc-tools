@@ -1,5 +1,4 @@
 import { Box, Text } from 'ink'
-import React from 'react'
 import { humanSize } from '../../core/format.js'
 import { useTheme } from '../ThemeContext.js'
 

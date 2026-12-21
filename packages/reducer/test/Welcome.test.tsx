@@ -1,5 +1,4 @@
 import { render } from 'ink-testing-library'
-import React from 'react'
 import { describe, expect, it } from 'vitest'
 import { Mod } from '../src/Mod.js'
 import { buildTheme } from '../src/theme.js'

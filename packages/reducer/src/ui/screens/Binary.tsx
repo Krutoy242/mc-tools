@@ -4,7 +4,7 @@ import type { JarMetaLoader } from '../../jarMeta.js'
 import type { Mod, ModSwitchFailure  } from '../../Mod.js'
 import type { IterationEntry } from '../components/IterationLog.js'
 import { Box, Text, useInput } from 'ink'
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   classifyAfterAnswer,
   computeBundles,

@@ -32,7 +32,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsdown && cp src/parser-generated.mjs dist/parser-generated.mjs",
+    "build": "tsdown && node -e \"import('node:fs').then(fs => fs.copyFileSync('src/parser-generated.mjs', 'dist/parser-generated.mjs'))\"",
     "coverage": "vitest run --coverage",
     "test": "vitest run",
     "build:parser": "node scripts/build-parser.mjs",
@@ -40,7 +40,7 @@
     "pretest": "pnpm run build:parser"
   },
   "peerDependencies": {
-    "eslint": "^9.0.0"
+    "eslint": "^10.0.0"
   },
   "dependencies": {
     "balanced-match": "^3.0.1",
@@ -50,7 +50,7 @@
   },
   "devDependencies": {
     "@types/balanced-match": "^3.0.2",
-    "eslint": "^9.39.4",
+    "eslint": "10.17.0",
     "peggy": "^3.0.2"
   },
   "publishConfig": {

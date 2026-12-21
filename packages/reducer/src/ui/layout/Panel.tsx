@@ -1,6 +1,5 @@
 import type { ReactNode } from 'react'
 import { Box, Text } from 'ink'
-import React from 'react'
 import { useTheme } from '../ThemeContext.js'
 
 interface PanelProps {

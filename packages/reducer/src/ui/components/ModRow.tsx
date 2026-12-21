@@ -2,7 +2,6 @@
 /* eslint-disable style/jsx-one-expression-per-line */
 import type { Mod } from '../../Mod.js'
 import { Box, Text } from 'ink'
-import React from 'react'
 import stringWidth from 'string-width'
 import { useTheme } from '../ThemeContext.js'
 import { SizeBar } from './SizeBar.js'

@@ -1,7 +1,6 @@
 import type { DescriptionService } from '../../descriptionService.js'
 import type { JarMetaLoader } from '../../jarMeta.js'
 import type { Mod } from '../../Mod.js'
-import React from 'react'
 import { Mod as ModClass } from '../../Mod.js'
 import { ModSelector } from '../components/ModSelector.js'
 

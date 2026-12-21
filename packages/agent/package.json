@@ -12,6 +12,12 @@
     "url": "git+https://github.com/Krutoy242/mc-tools.git",
     "directory": "packages/agent"
   },
+  "bugs": "https://github.com/Krutoy242/mc-tools/issues",
+  "keywords": [
+    "automation",
+    "minecraft",
+    "tools"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.mts",
@@ -31,11 +37,5 @@
     "citty": "^0.2.2",
     "consola": "^3.4.2",
     "pathe": "^2.0.3"
-  },
-  "bugs": "https://github.com/Krutoy242/mc-tools/issues",
-  "keywords": [
-    "automation",
-    "minecraft",
-    "tools"
-  ]
+  }
 }

@@ -1,7 +1,7 @@
 import { Box, Text } from 'ink'
 import BigText from 'ink-big-text'
 import Gradient from 'ink-gradient'
-import React, { useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTheme } from '../ThemeContext.js'
 
 interface SplashProps {

@@ -1,5 +1,4 @@
 import { Box, Text } from 'ink'
-import React from 'react'
 import { hashName } from '../../theme.js'
 import { useTheme } from '../ThemeContext.js'
 

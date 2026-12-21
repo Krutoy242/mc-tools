@@ -2,7 +2,6 @@
 import type { DependencyBundle, Status, StatusMap } from '../../binarySearch.js'
 import type { Mod } from '../../Mod.js'
 import { Box, Text } from 'ink'
-import React from 'react'
 import { getStatus } from '../../binarySearch.js'
 import { useTerminalSize } from '../hooks/useTerminalSize.js'
 import { useTheme } from '../ThemeContext.js'

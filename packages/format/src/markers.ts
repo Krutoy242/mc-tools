@@ -90,7 +90,6 @@ export const DEBRIS_PREAMBLE = `
 
 // ${MARKERS.debrisFence}
 // =============================================================
-/* eslint max-statements-per-line: "warn" */
 /* eslint style/semi: ["error", "always"] */
 /* eslint-disable antfu/consistent-list-newline */
 /* eslint-disable curly */
