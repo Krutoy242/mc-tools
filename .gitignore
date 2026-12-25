@@ -9,6 +9,8 @@ packages/*/lib
 packages/curseforge/*-cache.json
 packages/agent/mod/out/
 packages/agent/mod/*.jar
+packages/fastucp/out/
+packages/fastucp/*.jar
 .cache
 
 # Per-agent entry points pointing at the canonical .agents/AGENTS.md.
