@@ -130,6 +130,26 @@ export async function createMockAgent(
               },
             }
             break
+          case 'studio': {
+            const action = String(req.action ?? 'render')
+            const hasLt = req.lt && typeof req.lt === 'object'
+            const hasStruct = req.structure && typeof req.structure === 'object'
+            reply = {
+              ok                 : true,
+              action,
+              kind               : hasLt ? 'littletiles' : (hasStruct ? 'blocks' : 'empty'),
+              stage              : [0, 80, 0, 9, 9, 9],
+              bounds             : [0, 80, 0, 9, 9, 9],
+              blocksPlaced       : hasStruct ? (req.structure as { blocks?: number[] }).blocks?.filter(b => b > 0).length ?? 0 : 0,
+              tileEntitiesApplied: 0,
+              ...hasLt ? { ltGrid: 32, ltTiles: 873 } : {},
+              ...action === 'clear' ? { cleared: true } : {},
+              ...action === 'render' || action === 'shot'
+                ? { path: String(req.out ?? shotPath), width: Number(req.tileSize ?? 512) * 2, height: Number(req.tileSize ?? 512) * 2, tileSize: Number(req.tileSize ?? 512) }
+                : {},
+            }
+            break
+          }
         }
       }
       socket.write(`${JSON.stringify(reply)}\n`)

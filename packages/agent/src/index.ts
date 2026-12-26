@@ -27,3 +27,23 @@ export {
   type ZsCheckResult,
   type ZsDiagnostic,
 } from './cmd.ts'
+export {
+  loadLtSnbtFile,
+  loadRcstStudioPayload,
+  nbtTagToSnbt,
+  normalizeBlocksArray,
+  STUDIO_TIMEOUT_MS,
+  type StudioBlockCell,
+  type StudioBlocksArray,
+  type StudioCameraInfo,
+  studioClear,
+  studioRender,
+  type StudioRenderOptions,
+  studioScreenshot,
+  studioSetup,
+  studioShot,
+  type StudioShotOptions,
+  type StudioStageOptions,
+  type StudioStructurePayload,
+  type StudioTileEntity,
+} from './studio.ts'

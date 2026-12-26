@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { realpathSync } from 'node:fs'
+import type { StudioBlocksArray, StudioStructurePayload } from './studio.ts'
+import { readFileSync, realpathSync } from 'node:fs'
+import { resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import chalk from 'chalk'
@@ -31,6 +33,16 @@ import {
   scanCraftTweakerLog,
   stripMcFormatting,
 } from './status.ts'
+import {
+  loadLtSnbtFile,
+  loadRcstStudioPayload,
+
+  studioClear,
+  studioRender,
+  studioSetup,
+  studioShot,
+
+} from './studio.ts'
 
 function out(line: string): void {
   process.stdout.write(`${line}\n`)
@@ -859,6 +871,217 @@ const zsCmd = defineCommand({
   },
 })
 
+function parseStudioSize(raw: unknown): number | [number, number, number] | undefined {
+  if (raw === undefined || raw === '') return undefined
+  const s = String(raw).trim()
+  if (/[x,]/i.test(s)) {
+    const parts = s.split(/[\sx,]+/).filter(Boolean).map(Number)
+    if (parts.length !== 3 || parts.some(n => !Number.isFinite(n) || n < 1)) {
+      throw new Error(`Invalid --size "${s}" — expected N or WxHxL or W,H,L`)
+    }
+    return [Math.floor(parts[0]), Math.floor(parts[1]), Math.floor(parts[2])]
+  }
+  const n = Number(s)
+  if (!Number.isFinite(n) || n < 1) throw new Error(`Invalid --size "${s}"`)
+  return Math.floor(n)
+}
+
+function formatStudioSummary(r: Record<string, unknown>): string {
+  const parts = [`STUDIO ${str(r.action, 'ok').toUpperCase()}`]
+  if (r.kind) parts.push(`kind=${str(r.kind)}`)
+  if (Array.isArray(r.stage) && r.stage.length === 6) {
+    parts.push(`stage=${r.stage[3]}x${r.stage[4]}x${r.stage[5]}@(${r.stage[0]},${r.stage[1]},${r.stage[2]})`)
+  }
+  if (typeof r.blocksPlaced === 'number' && r.blocksPlaced > 0) parts.push(`blocks=${r.blocksPlaced}`)
+  if (typeof r.tileEntitiesApplied === 'number' && r.tileEntitiesApplied > 0) parts.push(`tes=${r.tileEntitiesApplied}`)
+  if (typeof r.ltTiles === 'number' && r.ltTiles > 0) parts.push(`lt=${r.ltTiles}@grid${str(r.ltGrid)}`)
+  if (r.cleared !== undefined) parts.push(`cleared=${String(r.cleared)}`)
+  if (r.path) parts.push(`out=${str(r.path)} (${str(r.width)}x${str(r.height)})`)
+  return parts.join(' | ')
+}
+
+const studioSetupSub = defineCommand({
+  meta: { name: 'setup', description: 'Build an empty checkerboard studio stage (default 9x9x9) and enable flight' },
+  args: {
+    size  : { type: 'string', description: 'Stage interior size: N or WxHxL (default 9)' },
+    origin: { type: 'string', description: 'Origin corner x,y,z (default 0,80,0)' },
+    pad   : { type: 'string', description: 'Padding around placed object' },
+    force : { type: 'boolean', description: 'Allow modifying non-TEST_ worlds', default: false },
+    json  : { type: 'boolean', description: 'Output JSON', default: false },
+    cwd   : { type: 'string', description: 'Game directory override' },
+  },
+  async run({ args }) {
+    const gameDir = findGameDir(args.cwd)
+    const r = await studioSetup({
+      size  : parseStudioSize(args.size),
+      origin: args.origin ? parseCoordTriple(args.origin) : undefined,
+      pad   : args.pad !== undefined ? parseNum(args.pad, '--pad') : undefined,
+      force : args.force,
+    })
+    appendMcLog(gameDir, 'mc.studio.setup', { ok: r.ok, stage: r.stage, err: r.err })
+    if (args.json) {
+      out(JSON.stringify(r, null, 2))
+      if (!r.ok) process.exitCode = 1
+      return
+    }
+    if (!r.ok) {
+      consola.error(`studio setup failed: ${r.err ?? 'unknown error'}`)
+      process.exitCode = 1
+      return
+    }
+    out(formatStudioSummary(r as unknown as Record<string, unknown>))
+  },
+})
+
+const studioShotSub = defineCommand({
+  meta: { name: 'shot', description: 'Capture Front/Side/Top/Iso views of the active studio into a 2x2 PNG' },
+  args: {
+    'out'      : { type: 'string', description: 'Output PNG path (default .cache/e2ee-agent/studio.png)' },
+    'tile-size': { type: 'string', description: 'Per-quadrant square tile size in px (default 512)' },
+    'fov'      : { type: 'string', description: 'Target ortho FOV in degrees (default 20)' },
+    'iso-fov'  : { type: 'string', description: 'Target isometric FOV in degrees (default 35)' },
+    'margin'   : { type: 'string', description: 'Framing margin multiplier (default 1.15)' },
+    'labels'   : { type: 'boolean', description: 'Draw quadrant labels', default: true },
+    'json'     : { type: 'boolean', description: 'Output JSON', default: false },
+    'cwd'      : { type: 'string', description: 'Game directory override' },
+  },
+  async run({ args }) {
+    const gameDir = findGameDir(args.cwd)
+    const r = await studioShot({
+      out     : args.out ? resolve(args.out) : undefined,
+      tileSize: args['tile-size'] !== undefined ? parseNum(args['tile-size'], '--tile-size') : undefined,
+      fov     : args.fov !== undefined ? parseNum(args.fov, '--fov') : undefined,
+      isoFov  : args['iso-fov'] !== undefined ? parseNum(args['iso-fov'], '--iso-fov') : undefined,
+      margin  : args.margin !== undefined ? parseNum(args.margin, '--margin') : undefined,
+      labels  : parseBoolArg(args.labels, true),
+    })
+    appendMcLog(gameDir, 'mc.studio.shot', { ok: r.ok, path: r.path, err: r.err })
+    if (args.json) {
+      out(JSON.stringify(r, null, 2))
+      if (!r.ok) process.exitCode = 1
+      return
+    }
+    if (!r.ok) {
+      consola.error(`studio shot failed: ${r.err ?? 'unknown error'}`)
+      process.exitCode = 1
+      return
+    }
+    out(formatStudioSummary(r as unknown as Record<string, unknown>))
+  },
+})
+
+const studioRenderSub = defineCommand({
+  meta: { name: 'render', description: 'Build studio, optionally place --rcst/--lt/--blocks, and capture 2x2 PNG' },
+  args: {
+    'rcst'     : { type: 'string', description: 'Path to Recurrent Complex .rcst file' },
+    'lt'       : { type: 'string', description: 'Path to LittleTiles SNBT file' },
+    'blocks'   : { type: 'string', description: 'Path to JSON file containing blocks[y][z][x] or compact structure' },
+    'size'     : { type: 'string', description: 'Minimum/empty stage interior size: N or WxHxL (default 9)' },
+    'origin'   : { type: 'string', description: 'Origin corner x,y,z (default 0,80,0)' },
+    'pad'      : { type: 'string', description: 'Padding around placed object' },
+    'out'      : { type: 'string', description: 'Output PNG path (default .cache/e2ee-agent/studio.png)' },
+    'tile-size': { type: 'string', description: 'Per-quadrant square tile size in px (default 512)' },
+    'fov'      : { type: 'string', description: 'Target ortho FOV in degrees (default 20)' },
+    'iso-fov'  : { type: 'string', description: 'Target isometric FOV in degrees (default 35)' },
+    'margin'   : { type: 'string', description: 'Framing margin multiplier' },
+    'labels'   : { type: 'boolean', description: 'Draw quadrant labels', default: true },
+    'force'    : { type: 'boolean', description: 'Allow modifying non-TEST_ worlds', default: false },
+    'json'     : { type: 'boolean', description: 'Output JSON', default: false },
+    'cwd'      : { type: 'string', description: 'Game directory override' },
+  },
+  async run({ args }) {
+    const gameDir = findGameDir(args.cwd)
+    const sources = [args.rcst, args.lt, args.blocks].filter(Boolean).length
+    if (sources > 1) {
+      throw new Error('Pass at most one of --rcst, --lt, or --blocks')
+    }
+    let structure: StudioStructurePayload | undefined
+    let blocks: StudioBlocksArray | undefined
+    let ltSnbt: string | undefined
+    if (args.rcst) {
+      structure = await loadRcstStudioPayload(args.rcst)
+    }
+    else if (args.lt) {
+      ltSnbt = loadLtSnbtFile(args.lt)
+    }
+    else if (args.blocks) {
+      const parsed = JSON.parse(readFileSync(args.blocks, 'utf8')) as unknown
+      if (Array.isArray(parsed)) {
+        blocks = parsed as StudioBlocksArray
+      }
+      else if (parsed && typeof parsed === 'object' && 'palette' in parsed && 'blocks' in parsed) {
+        structure = parsed as StudioStructurePayload
+      }
+      else {
+        throw new Error(`Invalid --blocks JSON in ${args.blocks}: expected 3D array or {size,palette,blocks}`)
+      }
+    }
+
+    const r = await studioRender({
+      structure,
+      blocks,
+      ltSnbt,
+      size    : parseStudioSize(args.size),
+      origin  : args.origin ? parseCoordTriple(args.origin) : undefined,
+      pad     : args.pad !== undefined ? parseNum(args.pad, '--pad') : undefined,
+      out     : args.out ? resolve(args.out) : undefined,
+      tileSize: args['tile-size'] !== undefined ? parseNum(args['tile-size'], '--tile-size') : undefined,
+      fov     : args.fov !== undefined ? parseNum(args.fov, '--fov') : undefined,
+      isoFov  : args['iso-fov'] !== undefined ? parseNum(args['iso-fov'], '--iso-fov') : undefined,
+      margin  : args.margin !== undefined ? parseNum(args.margin, '--margin') : undefined,
+      labels  : parseBoolArg(args.labels, true),
+      force   : args.force,
+    })
+    appendMcLog(gameDir, 'mc.studio.render', { ok: r.ok, kind: r.kind, path: r.path, blocksPlaced: r.blocksPlaced, ltTiles: r.ltTiles, err: r.err })
+    if (args.json) {
+      out(JSON.stringify(r, null, 2))
+      if (!r.ok) process.exitCode = 1
+      return
+    }
+    if (!r.ok) {
+      consola.error(`studio render failed: ${r.err ?? 'unknown error'}`)
+      process.exitCode = 1
+      return
+    }
+    out(formatStudioSummary(r as unknown as Record<string, unknown>))
+  },
+})
+
+const studioClearSub = defineCommand({
+  meta: { name: 'clear', description: 'Erase the last built studio stage and its contents' },
+  args: {
+    force: { type: 'boolean', description: 'Allow modifying non-TEST_ worlds', default: false },
+    json : { type: 'boolean', description: 'Output JSON', default: false },
+    cwd  : { type: 'string', description: 'Game directory override' },
+  },
+  async run({ args }) {
+    const gameDir = findGameDir(args.cwd)
+    const r = await studioClear({ force: args.force })
+    appendMcLog(gameDir, 'mc.studio.clear', { ok: r.ok, cleared: r.cleared, err: r.err })
+    if (args.json) {
+      out(JSON.stringify(r, null, 2))
+      if (!r.ok) process.exitCode = 1
+      return
+    }
+    if (!r.ok) {
+      consola.error(`studio clear failed: ${r.err ?? 'unknown error'}`)
+      process.exitCode = 1
+      return
+    }
+    out(formatStudioSummary(r as unknown as Record<string, unknown>))
+  },
+})
+
+const studioCmd = defineCommand({
+  meta       : { name: 'studio', description: '3D workbench studio stage and 2x2 multi-view screenshots' },
+  subCommands: {
+    setup : studioSetupSub,
+    shot  : studioShotSub,
+    render: studioRenderSub,
+    clear : studioClearSub,
+  },
+})
+
 export const mcMain = defineCommand({
   meta: {
     name       : 'mc',
@@ -878,6 +1101,7 @@ export const mcMain = defineCommand({
     click : clickCmd,
     shot  : shotCmd,
     zs    : zsCmd,
+    studio: studioCmd,
     perf  : perfCmd,
   },
 })
@@ -900,6 +1124,17 @@ const VALUE_FLAGS = new Set([
   '--at',
   '--loader',
   '--sample',
+  '--size',
+  '--origin',
+  '--pad',
+  '--fov',
+  '--iso-fov',
+  '--margin',
+  '--tile-size',
+  '--out',
+  '--rcst',
+  '--lt',
+  '--blocks',
 ])
 
 const CMD_VALUE_FLAGS = new Set(['--timeout', '--cwd'])
@@ -911,7 +1146,7 @@ export function preprocessArgv(rawArgv: string[]): string[] {
   let idx = 0
   if (idx < args.length && !args[idx].startsWith('-')) {
     head.push(args[idx++])
-    if (head[0] === 'zs' && idx < args.length && !args[idx].startsWith('-')) {
+    if ((head[0] === 'zs' || head[0] === 'studio') && idx < args.length && !args[idx].startsWith('-')) {
       head.push(args[idx++])
     }
   }

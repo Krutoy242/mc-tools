@@ -833,23 +833,29 @@ final class Telemetry {
                 return lastShotPath;
             }
         }
+        BufferedImage img = captureRawImage(SHOT_TIMEOUT_MS);
+        if (img == null) {
+            return null;
+        }
+        return writeScreenshotPng(img);
+    }
+
+    static BufferedImage captureRawImage(long timeoutMs) {
+        if (isMinimized()) {
+            return null;
+        }
         CompletableFuture<BufferedImage> fut = new CompletableFuture<BufferedImage>();
         CompletableFuture<BufferedImage> prev = PENDING_SHOT.getAndSet(fut);
         if (prev != null && !prev.isDone()) {
             prev.cancel(false);
         }
-        BufferedImage img;
         try {
-            img = fut.get(SHOT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            return fut.get(timeoutMs, TimeUnit.MILLISECONDS);
         } catch (Throwable t) {
             AgentMod.LOG.warn("E2EE-AGENT screenshot capture failed: " + t);
             PENDING_SHOT.compareAndSet(fut, null);
             return null;
         }
-        if (img == null) {
-            return null;
-        }
-        return writeScreenshotPng(img);
     }
 
     private static String writeScreenshotPng(BufferedImage img) {

@@ -263,6 +263,7 @@ public class SocketServer {
             !hasVal(req, "mixins") || rb(req, "mixins"),
             !hasVal(req, "modloaded") || rb(req, "modloaded")));
         m.put("perf", req -> PerfMonitor.handle(req));
+        m.put("studio", req -> StudioOps.handle(req));
         return java.util.Collections.unmodifiableMap(m);
     }
 
@@ -278,7 +279,8 @@ public class SocketServer {
         }
         long t0 = System.nanoTime();
         boolean trackPerf = "cmd".equals(cmd) || "zscheck".equals(cmd)
-            || "join".equals(cmd) || "reset".equals(cmd) || "regdump".equals(cmd);
+            || "join".equals(cmd) || "reset".equals(cmd) || "regdump".equals(cmd)
+            || "studio".equals(cmd);
         PerfMonitor.Snap perfBefore = trackPerf ? PerfMonitor.mark() : null;
         try {
             JsonElement res = h.run(req);
@@ -297,9 +299,15 @@ public class SocketServer {
                 if (!"state".equals(cmd)) {
                     JsonObject argsCopy = new JsonObject();
                     for (Map.Entry<String, JsonElement> ev : req.entrySet()) {
-                        if (!"cmd".equals(ev.getKey())) {
-                            argsCopy.add(ev.getKey(), ev.getValue());
+                        String k = ev.getKey();
+                        if ("cmd".equals(k)) {
+                            continue;
                         }
+                        if ("studio".equals(cmd) && ("structure".equals(k) || "blocks".equals(k) || "lt".equals(k))) {
+                            argsCopy.addProperty(k, "<omitted>");
+                            continue;
+                        }
+                        argsCopy.add(k, ev.getValue());
                     }
                     if (argsCopy.size() > 0) {
                         entry.add("args", argsCopy);

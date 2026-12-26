@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer'
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -342,4 +343,116 @@ describe('agent cli', () => {
     await runCli(['status', '--cwd', cwd])
     expect(out.join('')).toContain('INIT ERROR (java.lang.NoSuchMethodError)')
   }, 15_000)
+
+  it('supports studio subcommands, preprocessArgv flags, blocks normalization, and studioScreenshot', async () => {
+    expect(preprocessArgv(['studio', 'render', '--size', '9', '--origin', '-5,80,-5', '--tile-size', '256', '--no-labels', '--json'])).toEqual([
+      'studio',
+      'render',
+      '--size=9',
+      '--origin=-5,80,-5',
+      '--tile-size=256',
+      '--no-labels',
+      '--json',
+    ])
+
+    const { nbtTagToSnbt, normalizeBlocksArray, studioScreenshot } = await import('../src/studio.ts')
+    const payload = normalizeBlocksArray([
+      [['minecraft:stone', null], ['wool:5', { id: 'minecraft:chest', meta: 2, nbt: '{CustomName:"Box"}' }]],
+    ])
+    expect(payload.size).toEqual([2, 1, 2])
+    expect(payload.palette).toEqual(['minecraft:air', 'minecraft:stone', 'minecraft:wool', 'minecraft:chest'])
+    expect(payload.blocks).toEqual([1, 0, 2, 3])
+    expect(payload.metadata).toEqual([0, 0, 5, 2])
+    expect(payload.tileEntities).toEqual([{ x: 1, y: 0, z: 1, snbt: '{CustomName:"Box"}' }])
+
+    expect(nbtTagToSnbt({
+      type : 'compound',
+      value: {
+        id   : { type: 'string', value: 'minecraft:chest' },
+        x    : { type: 'int', value: 3 },
+        flag : { type: 'byte', value: 1 },
+        bytes: { type: 'byteArray', value: [1, 2] },
+        items: { type: 'list', value: { type: 'compound', value: [] } },
+        note : { type: 'string', value: 'a\nb\t"q"\\e' },
+      },
+    })).toBe('{id:"minecraft:chest",x:3,flag:1b,bytes:[B;1B,2B],items:[],note:"a\nb\t\\"q\\"\\\\e"}')
+
+    const { loadRcstStudioPayload } = await import('../src/studio.ts')
+    const { serializeRcst } = await import('@mctools/utils/reccomplex')
+    const rcBuf = serializeRcst({
+      info   : {},
+      infoRaw: Buffer.from('{}', 'utf8'),
+      root   : {
+        type : 'compound',
+        name : '',
+        value: {
+          blockCollection: {
+            type : 'compound',
+            value: {
+              width   : { type: 'int', value: 2 },
+              height  : { type: 'int', value: 1 },
+              length  : { type: 'int', value: 2 },
+              mapping : { type: 'list', value: { type: 'string', value: ['minecraft:air', 'reccomplex:generic_space', 'minecraft:chest'] } },
+              metadata: { type: 'byteArray', value: [0, 0, 0, 0] },
+              blocks  : { type: 'compound', value: { blockBytes: { type: 'byteArray', value: [1, 2, 0, 0] } } },
+            },
+          },
+          tileEntities: { type: 'list', value: { type: 'compound', value: [] } },
+        },
+      },
+      width       : 2,
+      height      : 1,
+      length      : 2,
+      palette     : ['minecraft:air', 'reccomplex:generic_space', 'minecraft:chest'],
+      blocks      : [1, 2, 0, 0],
+      metadata    : [0, 0, 0, 0],
+      tileEntities: [{
+        id  : { type: 'string', value: 'Chest' },
+        x   : { type: 'int', value: 1 },
+        y   : { type: 'int', value: 0 },
+        z   : { type: 'int', value: 0 },
+        Name: { type: 'string', value: 'Line1\n"Line2"' },
+      }],
+      entities: [],
+    })
+    const cwd = makeGameDir()
+    const rcPath = join(cwd, 'fixture.rcst')
+    writeFileSync(rcPath, rcBuf)
+    const rcPayload = await loadRcstStudioPayload(rcPath)
+    expect(rcPayload.palette).toEqual(['minecraft:air', 'minecraft:air', 'minecraft:chest'])
+    expect(rcPayload.tileEntities).toEqual([{
+      x   : 1,
+      y   : 0,
+      z   : 0,
+      snbt: '{id:"minecraft:chest",x:1,y:0,z:0,Name:"Line1\n\\"Line2\\""}',
+    }])
+
+    mocks.push(await createMockAgent())
+    const out: string[] = []
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      out.push(String(chunk))
+      return true
+    })
+
+    const res = await studioScreenshot([[['minecraft:stone']]], { tileSize: 256, out: 'out/test.png' })
+    expect(res).toMatchObject({ ok: true, action: 'render', kind: 'blocks', blocksPlaced: 1, width: 512, height: 512 })
+
+    await runCli(['studio', 'setup', '--size', '9', '--origin', '0,80,0', '--cwd', cwd])
+    expect(out.join('')).toContain('STUDIO SETUP')
+
+    out.length = 0
+    await runCli(['studio', 'render', '--json', '--cwd', cwd])
+    expect(JSON.parse(out.join(''))).toMatchObject({ ok: true, action: 'render', kind: 'empty', width: 1024, height: 1024 })
+
+    out.length = 0
+    const ltPath = join(cwd, 'cube.snbt')
+    writeFileSync(ltPath, '{grid:32,size:[I;32,32,32],tiles:[]}', 'utf8')
+    await runCli(['studio', 'render', '--lt', ltPath, '--tile-size', '256', '--json', '--cwd', cwd])
+    expect(JSON.parse(out.join(''))).toMatchObject({ ok: true, action: 'render', kind: 'littletiles', ltGrid: 32, width: 512 })
+
+    out.length = 0
+    await runCli(['studio', 'clear', '--cwd', cwd])
+    expect(out.join('')).toContain('STUDIO CLEAR')
+    expect(process.exitCode).toBeUndefined()
+  })
 })
