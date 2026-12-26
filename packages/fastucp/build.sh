@@ -8,9 +8,9 @@ find_cleanroom_root() {
   if [ -n "${CLEANROOM_HOME:-}" ] && [ -d "$CLEANROOM_HOME/relauncher/libraries" ]; then
     echo "$CLEANROOM_HOME"; return
   fi
-  for c in "$HOME/.cleanroom" "$USERPROFILE/.cleanroom" "/c/Users/${USERNAME:-}/"'.cleanroom'; do
-    if [ -n "$c" ] && [ -d "$c/relauncher/libraries" ]; then
-      echo "$c"; return
+  for base in "${HOME:-}" "${USERPROFILE:-}" "${USERNAME:+/c/Users/$USERNAME}"; do
+    if [ -n "$base" ] && [ -d "$base/.cleanroom/relauncher/libraries" ]; then
+      echo "$base/.cleanroom"; return
     fi
   done
   echo "ERROR: Cannot find ~/.cleanroom/relauncher/libraries. Set CLEANROOM_HOME." >&2
@@ -76,7 +76,7 @@ CLS_W="$(to_win "$CLS")"
   -Xlint:all,-options,-removal,-deprecation,-rawtypes,-unchecked,-path \
   -cp "$CP_W" \
   -d "$CLS_W" \
-  "$(to_win "$MODDIR/src/com/e2ee/fastucp/FastUcpPlugin.java")"
+  "$(to_win "$MODDIR/src/fastucp/FastUcpPlugin.java")"
 
 # Compile JDK 25 URLClassPath hook classes against Cleanroom/Foundation + jdk.internal.loader.
 "$JAVAC" \
@@ -84,8 +84,7 @@ CLS_W="$(to_win "$CLS")"
   -Xlint:all,-removal,-deprecation,-rawtypes,-unchecked,-path \
   -cp "$CP_W${SEP}$CLS_W" \
   -d "$CLS_W" \
-  "$(to_win "$MODDIR/src/com/e2ee/fastucp/FastUcpInstaller.java")" \
-  "$(to_win "$MODDIR/src/com/e2ee/fastucp/FastURLClassPath.java")"
+  "$(to_win "$MODDIR/src/fastucp/FastURLClassPath.java")"
 
 cp "$MODDIR/mcmod.info" "$CLS/mcmod.info"
 

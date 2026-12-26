@@ -1,7 +1,7 @@
 [{
   "modid": "fastucp",
   "name": "FastUCP",
-  "description": "Indexes URLClassPath JAR directories and wide-dir entries on JDK 25 / Cleanroom to eliminate linear jar scans during startup.",
+  "description": "Indexes URLClassPath JAR directories and root/META-INF entries on JDK 25 / Cleanroom to eliminate linear jar scans during startup.",
   "version": "0.1.0",
   "mcversion": "1.12.2",
   "authorList": ["E2EE"]
