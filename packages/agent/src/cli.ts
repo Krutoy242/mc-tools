@@ -2,7 +2,7 @@
 import type { Face, UVRect } from './lt/index.ts'
 import type { StudioBlocksArray, StudioStructurePayload } from './studio.ts'
 import { readFileSync, realpathSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { basename, dirname, extname, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import chalk from 'chalk'
@@ -26,12 +26,14 @@ import {
 } from './cmd.ts'
 import {
   boxToUV,
+  buildFromSpecFile,
   buildPaletteIndex,
   loadClientBlockDump,
   ltDump,
   ltVerify,
   queryPalette,
   TextureAtlasIndex,
+  withItemDisplayName,
 } from './lt/index.ts'
 import {
   appendMcLog,
@@ -478,12 +480,14 @@ const invCmd = defineCommand({
 })
 
 const giveCmd = defineCommand({
-  meta: { name: 'give', description: 'Give an item to the player with concise inventory logging' },
+  meta: { name: 'give', description: 'Give an item (or --lt LittleTiles .snbt/.json) to the player with concise inventory logging' },
   args: {
-    item : { type: 'positional', required: true, description: 'Registry ID (e.g. minecraft:chest)' },
+    item : { type: 'positional', required: false, description: 'Registry ID (default littletiles:multitiles when --lt is set)' },
     count: { type: 'positional', required: false, description: 'Stack count (default 1)' },
     meta : { type: 'positional', required: false, description: 'Damage/meta value (default 0)' },
     nbt  : { type: 'string', description: 'Optional SNBT tag compound' },
+    lt   : { type: 'string', description: 'Path to LittleTiles .snbt or .json spec file (avoids shell SNBT escaping)' },
+    name : { type: 'string', description: 'Optional display name for --lt item' },
     json : { type: 'boolean', description: 'Output JSON', default: false },
     cwd  : { type: 'string', description: 'Game directory override' },
   },
@@ -491,8 +495,29 @@ const giveCmd = defineCommand({
     const gameDir = findGameDir(args.cwd)
     const count = args.count !== undefined ? parseNum(args.count, 'count') : 1
     const meta = args.meta !== undefined ? parseNum(args.meta, 'meta') : 0
-    const r = await giveItem({ item: args.item, count, meta, nbt: args.nbt })
-    appendMcLog(gameDir, 'mc.give', { item: args.item, count, meta, given: r.given, ok: r.ok === true, items: r.items })
+    let item = args.item
+    let nbt = args.nbt
+    if (args.name && !args.lt) {
+      throw new Error('--name is only supported with --lt')
+    }
+    if (args.lt) {
+      if (nbt) throw new Error('Pass either --lt or --nbt, not both')
+      const ltPath = resolve(gameDir, args.lt)
+      item = item ?? 'littletiles:multitiles'
+      if (extname(ltPath).toLowerCase() === '.json') {
+        const built = buildFromSpecFile(ltPath, { name: args.name })
+        nbt = withItemDisplayName(built.snbt, args.name ?? built.name)
+      }
+      else {
+        const rawSnbt = readFileSync(ltPath, 'utf8').trim()
+        nbt = args.name ? withItemDisplayName(rawSnbt, args.name) : rawSnbt
+      }
+    }
+    if (!item) {
+      throw new Error('Usage: pnpm mc give <item> [count] [meta] [--nbt ...] | pnpm mc give --lt <file> [--name "..."]')
+    }
+    const r = await giveItem({ item, count, meta, nbt })
+    appendMcLog(gameDir, 'mc.give', { item, count, meta, given: r.given, ok: r.ok === true, items: r.items })
     if (r.ok !== true) {
       consola.error(String(r.err ?? JSON.stringify(r)))
       process.exitCode = 1
@@ -1177,6 +1202,7 @@ const ltPaletteQuerySub = defineCommand({
     'dump'       : { type: 'string', description: 'Input dump JSON' },
     'index'      : { type: 'string', description: 'Input palette index JSON' },
     'vanilla-jar': { type: 'string', description: 'Explicit path to Minecraft 1.12.2 client JAR' },
+    'compact'    : { type: 'boolean', description: 'Compact one-line output: id | hex | bloom' },
     'json'       : { type: 'boolean', description: 'Output raw JSON' },
     'cwd'        : { type: 'string', description: 'Game directory' },
   },
@@ -1205,6 +1231,16 @@ const ltPaletteQuerySub = defineCommand({
     }, gameDir, dumpPath, indexPath)
     if (args.json) {
       out(JSON.stringify(hits, null, 2))
+    }
+    else if (args.compact) {
+      for (const h of hits) {
+        const bloom = h.glowing
+          ? `L${h.bloomLight} ${Math.round(h.bloomCoverage * 100)}%${h.bloomHex ? ` ${h.bloomHex}` : ''}${h.animated ? ' ANIM' : ''}`
+          : h.lightValue > 0
+            ? `LIGHT:${h.lightValue}${h.animated ? ' ANIM' : ''}`
+            : (h.animated ? 'ANIM' : '-')
+        out(`${h.blockId} | ${h.hex} | ${bloom}`)
+      }
     }
     else {
       for (const h of hits) {
@@ -1317,9 +1353,105 @@ const ltVerifySub = defineCommand({
   },
 })
 
+const ltBuildSub = defineCommand({
+  meta: { name: 'build', description: 'Compile a declarative LittleTiles JSON spec to SNBT, with optional --verify, --render, and --give' },
+  args: {
+    spec  : { type: 'positional', required: true, description: 'Path to .json LT spec file' },
+    out   : { type: 'string', description: 'Output .snbt path (default <specDir>/<specName>.snbt)' },
+    name  : { type: 'string', description: 'Override model/item display name' },
+    verify: { type: 'boolean', description: 'Run live headless ltverify after building', default: false },
+    render: { type: 'string', description: 'Run studio 2x2 render to this PNG path after building' },
+    give  : { type: 'boolean', description: 'Give the built littletiles:multitiles item to the player', default: false },
+    json  : { type: 'boolean', description: 'Output JSON summary', default: false },
+    cwd   : { type: 'string', description: 'Game directory' },
+  },
+  async run({ args }) {
+    const gameDir = findGameDir(args.cwd)
+    const specPath = resolve(gameDir, args.spec)
+    const outPath = args.out
+      ? resolve(gameDir, args.out)
+      : resolve(dirname(specPath), `${basename(specPath, extname(specPath))}.snbt`)
+    const built = buildFromSpecFile(specPath, { name: args.name, out: outPath })
+    const summary: Record<string, unknown> = {
+      ok              : true,
+      name            : built.name,
+      grid            : built.grid,
+      out             : outPath,
+      totalTiles      : built.totalTiles,
+      totalWedges     : built.totalWedges,
+      maxTilesPerBlock: built.maxTilesPerBlock,
+      min             : built.min,
+      size            : built.size,
+      materials       : built.materials,
+    }
+    let failed = false
+
+    if (args.verify) {
+      const v = await ltVerify(built.snbt, { maxBoxes: built.spec.checks?.maxTiles ?? 0 })
+      summary.verify = v
+      appendMcLog(gameDir, 'mc.lt.verify', { ok: v.ok, file: outPath, tiles: v.tiles, maxPerBlock: v.maxPerBlock, err: v.err })
+      if (!v.ok || v.err) failed = true
+    }
+
+    if (!failed && args.render) {
+      const pngPath = resolve(gameDir, args.render)
+      const sr = await studioRender({ ltSnbt: built.snbt, out: pngPath })
+      summary.render = sr
+      appendMcLog(gameDir, 'mc.studio.render', { ok: sr.ok, kind: sr.kind, path: sr.path, ltTiles: sr.ltTiles, err: sr.err })
+      if (!sr.ok) failed = true
+    }
+
+    if (!failed && args.give) {
+      const itemTag = withItemDisplayName(built.snbt, args.name ?? built.name)
+      const g = await giveItem({ item: 'littletiles:multitiles', count: 1, meta: 0, nbt: itemTag })
+      summary.give = g
+      appendMcLog(gameDir, 'mc.give', { item: 'littletiles:multitiles', count: 1, meta: 0, given: g.given, ok: g.ok === true, items: g.items })
+      if (g.ok !== true) failed = true
+    }
+
+    summary.ok = !failed
+    if (args.json) {
+      out(JSON.stringify(summary, null, 2))
+    }
+    else {
+      out(`LT BUILD ${failed ? 'FAIL' : 'OK'}: "${built.name}" grid=${built.grid} tiles=${built.totalTiles} wedges=${built.totalWedges} maxPerBlock=${built.maxTilesPerBlock} -> ${outPath}`)
+      for (const m of built.materials) {
+        out(`  - ${m.key} (${m.blockId}): ${m.totalDissolveVoxels} vox (${m.blocks.toFixed(4)} blk, ${m.tileCount} tiles)`)
+      }
+      if (args.verify && summary.verify) {
+        const v = summary.verify as Awaited<ReturnType<typeof ltVerify>>
+        if (v.err) {
+          consola.error(`  verify error: ${v.err}`)
+        }
+        else {
+          out(`  verify: ${v.ok ? 'OK' : 'WARN'} (density=${v.densityOk} budget=${v.budgetOk} blocks=${v.blocksOk} disjoint=${v.disjointOk} vol<=512=${v.volOk} opaque=${v.opaqueOk})`)
+          if (v.invalidBlocks && v.invalidBlocks.length > 0) {
+            out(`  invalidBlocks: ${v.invalidBlocks.join(', ')}`)
+          }
+          if ((v.overlaps ?? 0) > 0) {
+            out(`  overlaps: ${v.overlaps}`)
+          }
+        }
+      }
+      if (args.render && summary.render) {
+        const sr = summary.render as Awaited<ReturnType<typeof studioRender>>
+        if (!sr.ok) consola.error(`  render error: ${sr.err ?? 'unknown error'}`)
+        else out(`  render: ${sr.path ?? args.render} (${sr.width ?? '?'}x${sr.height ?? '?'})`)
+      }
+      if (args.give && summary.give) {
+        const g = summary.give as Record<string, unknown>
+        if (g.ok !== true) consola.error(`  give error: ${str(g.err, 'unknown error')}`)
+        else out(`  give: ${str(g.given)}/${str(g.requested)} -> littletiles:multitiles ("${args.name ?? built.name}")`)
+      }
+    }
+    if (failed) process.exitCode = 1
+  },
+})
+
 const ltCmd = defineCommand({
-  meta       : { name: 'lt', description: 'LittleTiles block dumping, BloomTech/color palette queries, and headless SNBT verification' },
+  meta       : { name: 'lt', description: 'LittleTiles spec compilation, block dumping, BloomTech/color palette queries, and headless SNBT verification' },
   subCommands: {
+    build  : ltBuildSub,
     dump   : ltDumpSub,
     palette: ltPaletteCmd,
     verify : ltVerifySub,
@@ -1396,6 +1528,8 @@ const VALUE_FLAGS = new Set([
   '--max-l',
   '--limit',
   '--max-boxes',
+  '--name',
+  '--render',
 ])
 
 const CMD_VALUE_FLAGS = new Set(['--timeout', '--cwd'])

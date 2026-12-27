@@ -7,10 +7,19 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { preprocessArgv } from '../src/cli.ts'
 import {
   boxToUV,
+  buildFromSpec,
+  buildFromSpecFile,
   findVanillaJar,
+  hexToArgbInt,
   LtBuilder,
+  mirrorBoxX,
+  mirrorSliceX,
+  parseSliceId,
+  rotateBoxY,
+  rotateSliceY,
   SLICE_ID,
   TextureAtlasIndex,
+  withItemDisplayName,
 } from '../src/index.ts'
 
 const temps: string[] = []
@@ -202,5 +211,379 @@ describe('lt tools', () => {
       '--max-boxes=500',
       '.cache/lt/trophy_rat_tech.snbt',
     ])
+    expect(preprocessArgv(['lt', 'build', 'a.json', '--out', 'a.snbt', '--verify', '--render', 'a.png', '--give', '--name', 'Demo'])).toEqual([
+      'lt',
+      'build',
+      '--out=a.snbt',
+      '--verify',
+      '--render=a.png',
+      '--give',
+      '--name=Demo',
+      'a.json',
+    ])
+    expect(preprocessArgv(['give', '--lt', 'a.snbt', '--name', 'Demo'])).toEqual([
+      'give',
+      '--lt=a.snbt',
+      '--name=Demo',
+    ])
+    expect(preprocessArgv(['lt', 'palette', 'query', '--color', '#00ffff', '--compact'])).toEqual([
+      'lt',
+      'palette',
+      'query',
+      '--color=#00ffff',
+      '--compact',
+    ])
+  })
+
+  it('supports string material keys, unified box(), oct(), octRing(), and string slices', () => {
+    const b = new LtBuilder(32, 32, 32, 32, {
+      metal: 'tconevo:metal_block:1',
+      stone: 'minecraft:stone:0',
+      glow : 'randomthings:luminousblock:9',
+    })
+    b.box('metal', 0, 0, 0, 32, 2, 32)
+    b.oct('stone', 16, 16, 12, 2, 2, 4)
+    b.octRing('glow', 10, 1, 6, 1, 4, 5, 'stone')
+    b.box('stone', 12, 2, 2, 20, 6, 7, 'up_back')
+    expect(() => b.box('unknown', 0, 0, 0, 1, 1, 1)).toThrow(/Unknown material key/)
+    expect(() => b.box('stone', 0, 0, 0, 1, 1, 1, 'bad_slice')).toThrow(/Unknown LittleTiles slice/)
+    expect(parseSliceId('UP_FRONT')).toBe(SLICE_ID.UP_FRONT)
+    const res = b.build('Unified')
+    expect(res.totalWedges).toBe(1)
+    expect(res.snbt).toContain('block:"minecraft:stone"')
+    expect(res.snbt).not.toContain('minecraft:stone:0')
+    expect(res.materials.find(m => m.key === 'metal')?.totalDissolveVoxels).toBe(2048)
+  })
+
+  it('transforms box coordinates and slices accurately under mirrorX and rot4', () => {
+    // Magic pedestal wedge verification: (12,2,1)-(20,6,7) up_back around (16,16)
+    expect(rotateBoxY(12, 2, 1, 20, 6, 7, 16, 16, 1)).toEqual([25, 2, 12, 31, 6, 20])
+    expect(rotateBoxY(12, 2, 1, 20, 6, 7, 16, 16, 2)).toEqual([12, 2, 25, 20, 6, 31])
+    expect(rotateBoxY(12, 2, 1, 20, 6, 7, 16, 16, 3)).toEqual([1, 2, 12, 7, 6, 20])
+    expect(rotateSliceY(SLICE_ID.UP_BACK, 1)).toBe(SLICE_ID.UP_RIGHT)
+    expect(rotateSliceY(SLICE_ID.UP_BACK, 2)).toBe(SLICE_ID.UP_FRONT)
+    expect(rotateSliceY(SLICE_ID.UP_BACK, 3)).toBe(SLICE_ID.UP_LEFT)
+    expect(rotateSliceY(SLICE_ID.DOWN_BACK, 1)).toBe(SLICE_ID.DOWN_RIGHT)
+    expect(rotateSliceY(SLICE_ID.DOWN_BACK, 2)).toBe(SLICE_ID.DOWN_FRONT)
+    expect(rotateSliceY(SLICE_ID.DOWN_BACK, 3)).toBe(SLICE_ID.DOWN_LEFT)
+
+    // mirrorX verification + round-trip identity for every slice
+    expect(mirrorBoxX(1, 2, 12, 7, 6, 20, 16)).toEqual([25, 2, 12, 31, 6, 20])
+    expect(mirrorSliceX(SLICE_ID.UP_LEFT)).toBe(SLICE_ID.UP_RIGHT)
+    expect(mirrorSliceX(SLICE_ID.LEFT_FRONT)).toBe(SLICE_ID.RIGHT_FRONT)
+    expect(mirrorSliceX(SLICE_ID.UP_BACK)).toBe(SLICE_ID.UP_BACK)
+    for (let s = 24; s <= 35; s++) {
+      expect(mirrorSliceX(mirrorSliceX(s))).toBe(s)
+      expect(rotateSliceY(s, 4)).toBe(s)
+    }
+
+    // Builder mirrorX + rot4 with self-symmetric wedge deduplication
+    const b = new LtBuilder(32, 32, 32, 32, { s: 'minecraft:stone' })
+    b.rot4([['s', 12, 2, 1, 20, 6, 7, 'up_back']])
+    b.mirrorX([['s', 12, 8, 1, 20, 10, 4, 'up_back']]) // self-symmetric across X=16 -> 1 wedge, no overlap error
+    b.mirrorX([['s', 2, 8, 10, 6, 10, 14, 'up_left']]) // asymmetric -> 2 wedges
+    const res = b.build('Symmetry')
+    expect(res.totalWedges).toBe(7)
+    expect(res.snbt).toContain('[I;25,2,12,31,6,20,32]')
+    expect(res.snbt).toContain('[I;12,2,25,20,6,31,26]')
+    expect(res.snbt).toContain('[I;1,2,12,7,6,20,34]')
+  })
+
+  it('converts hex colors to signed ARGB int32 and builds emitters, onClick, and children', () => {
+    expect(hexToArgbInt('#78f5ff')).toBe(((255 << 24) | (0x78 << 16) | (0xF5 << 8) | 0xFF) | 0)
+    expect(hexToArgbInt('#80ff0000')).toBe(((0x80 << 24) | 0xFF0000) | 0)
+    expect(() => hexToArgbInt('bad')).toThrow(/Invalid hex color/)
+
+    const root = new LtBuilder(32, 32, 32, 32, {
+      base: 'chisel:laboratory:7',
+      glow: 'randomthings:luminousblock:9',
+    })
+    root.box('base', 4, 0, 4, 28, 10, 28)
+    root.addEmitter({ at: [2, 9, 2], block: 'glow', color: '#78f5ff', delay: 12 })
+    root.addEmitter({ at: [29, 9, 29], block: 'glow', color: '#eb8cff', delay: 12 })
+
+    const sndChild = new LtBuilder(32, 32, 32, 32, { gold: 'chisel:blockgold:2' })
+    sndChild.box('gold', 12, 10, 12, 20, 18, 20)
+    root.addChild(sndChild, { name: 'Bell', onClick: { sound: 'rats:rat_flute' } })
+
+    const msgChild = new LtBuilder(32, 32, 32, 32, { gold: 'chisel:blockgold:2' })
+    msgChild.box('gold', 12, 18, 12, 20, 20, 20)
+    root.addChild(msgChild, { name: 'Plaque', onClick: { message: 'Hello "Rat"!' } })
+
+    const res = root.build('Interactive')
+    expect(res.totalTiles).toBe(5) // 1 base + 2 emitters + 2 children
+    expect(res.snbt).toContain('ticker:0')
+    expect(res.snbt).toContain('ticker:6')
+    expect(res.snbt).toContain(`color:${hexToArgbInt('#78f5ff')}`)
+    expect(res.snbt).toContain('id:"advancedDoor"')
+    expect(res.snbt).toContain('sound:"rats:rat_flute"')
+    expect(res.snbt).toContain('opening:1b')
+    expect(res.snbt).toContain('opening:0b')
+    expect(res.snbt).toContain('id:"message",name:"Plaque",text:"Hello \\"Rat\\"!",right:1b')
+
+    // Root onClick.sound with no siblings attaches directly to root structure (no empty tiles:[] wrapper)
+    const single = new LtBuilder(16, 16, 16, 16, { stone: 'minecraft:stone' })
+    single.box('stone', 0, 0, 0, 16, 16, 16).setOnClick({ sound: { sound: 'minecraft:block.note.harp', volume: 0.5, pitch: 1.5 } })
+    const sres = single.build('NoteBlock')
+    expect(sres.snbt).not.toContain('tiles:[],children:')
+    expect(sres.snbt).toContain('structure:{id:"advancedDoor",name:"NoteBlock"')
+    expect(sres.snbt).toContain('volume:0.5f,pitch:1.5f')
+
+    // Root onClick.sound with siblings throws; root onClick.message with siblings attaches to root
+    const badRootSnd = new LtBuilder(16, 16, 16, 16, { stone: 'minecraft:stone', glow: 'randomthings:luminousblock:9' })
+    badRootSnd.box('stone', 0, 0, 0, 4, 4, 4).addEmitter({ at: [6, 0, 6], block: 'glow', color: '#78f5ff' }).setOnClick({ sound: 'rats:rat_flute' })
+    expect(() => badRootSnd.build('BadRootSnd')).toThrow(/cannot put onClick\.sound on root/)
+
+    const msgRoot = new LtBuilder(16, 16, 16, 16, { stone: 'minecraft:stone', glow: 'randomthings:luminousblock:9' })
+    msgRoot.box('stone', 0, 0, 0, 4, 4, 4).addEmitter({ at: [6, 0, 6], block: 'glow', color: '#78f5ff' }).setOnClick({ message: 'Hi!' })
+    expect(msgRoot.build('MsgRoot').snbt).toContain('structure:{id:"message",name:"MsgRoot",text:"Hi!",right:1b}')
+
+    // Root onClick with 0 own tiles throws instead of silently dropping
+    const emptyClick = new LtBuilder(16, 16, 16, 16, { stone: 'minecraft:stone' })
+    const childOnly = new LtBuilder(16, 16, 16, 16, { stone: 'minecraft:stone' })
+    childOnly.box('stone', 0, 0, 0, 4, 4, 4)
+    emptyClick.addChild(childOnly, { name: 'Part' }).setOnClick({ message: 'Oops' })
+    expect(() => emptyClick.build('EmptyRoot')).toThrow(/no own tiles/)
+
+    // Child setOnClick() is honored when added without opts.onClick
+    const p2 = new LtBuilder(16, 16, 16, 16, { stone: 'minecraft:stone' })
+    p2.box('stone', 0, 0, 0, 4, 4, 4)
+    const c2 = new LtBuilder(16, 16, 16, 16, { gold: 'chisel:blockgold:2' })
+    c2.box('gold', 0, 4, 0, 4, 8, 4).setOnClick({ sound: 'rats:rat_flute' })
+    p2.addChild(c2, { name: 'OwnClick' })
+    expect(p2.build('Parent').snbt).toContain('id:"advancedDoor",name:"OwnClick"')
+
+    // Reject cross-tree overlaps (emitter inside base, child overlapping root)
+    const ovEmitter = new LtBuilder(16, 16, 16, 16, { stone: 'minecraft:stone', glow: 'randomthings:luminousblock:9' })
+    ovEmitter.box('stone', 0, 0, 0, 8, 8, 8).addEmitter({ at: [2, 2, 2], block: 'glow', color: '#78f5ff' })
+    expect(() => ovEmitter.build('OvEmitter')).toThrow(/Cross-structure overlap/)
+
+    const ovChild = new LtBuilder(16, 16, 16, 16, { stone: 'minecraft:stone' })
+    ovChild.box('stone', 0, 0, 0, 8, 8, 8)
+    const chOv = new LtBuilder(16, 16, 16, 16, { stone: 'minecraft:stone' })
+    chOv.box('stone', 4, 4, 4, 10, 10, 10)
+    ovChild.addChild(chOv, { name: 'BadChild' })
+    expect(() => ovChild.build('OvChild')).toThrow(/Cross-structure overlap/)
+
+    // materialVolume includes emitters; resolveBlockId rejects typoed key without ':'
+    const emVol = new LtBuilder(16, 16, 16, 16, { glow: 'randomthings:luminousblock:9' })
+    emVol.box('glow', 0, 0, 0, 2, 2, 2).addEmitter({ at: [4, 0, 4], block: 'glow', color: '#00ffff' })
+    expect(emVol.materialVolume('glow').totalVoxels).toBe(9)
+    const badEm = new LtBuilder(16, 16, 16, 16, { glow: 'randomthings:luminousblock:9' })
+    badEm.box('glow', 0, 0, 0, 2, 2, 2).addEmitter({ at: [4, 0, 4], block: 'glwo', color: '#00ffff' })
+    expect(() => badEm.build('BadEm')).toThrow(/Unknown palette key or invalid block ID "glwo"/)
+
+    // octRing rejects odd innerSize even without coreMat
+    const oddRing = new LtBuilder(16, 16, 16, 16, { s: 'minecraft:stone' })
+    expect(() => oddRing.octRing('s', 12, 1, 7, 1, 0, 2)).toThrow(/even innerSize/)
+
+    // Reject both sound and message on one structure
+    const bad = new LtBuilder(16, 16, 16, 16, { stone: 'minecraft:stone' })
+    bad.box('stone', 0, 0, 0, 4, 4, 4).setOnClick({ sound: 'a', message: 'b' })
+    expect(() => bad.build('Bad')).toThrow(/both onClick\.sound and onClick\.message/)
+  })
+
+  it('compiles declarative JSON specs with extends, checks, children, and display names', () => {
+    const dir = makeTempDir()
+    writeFileSync(join(dir, 'base.json'), JSON.stringify({
+      grid   : 32,
+      palette: {
+        metal: 'tconevo:metal_block:1',
+        stone: 'minecraft:stone:0',
+        glow : 'randomthings:luminousblock:9',
+      },
+      boxes: [
+        ['metal', 0, 0, 0, 32, 2, 32],
+      ],
+      rot4: [
+        ['stone', 12, 2, 1, 20, 6, 7, 'up_back'],
+      ],
+      checks: {
+        supportY   : 2,
+        exactVolume: { metal: 2048 },
+      },
+    }))
+    writeFileSync(join(dir, 'child.json'), JSON.stringify({
+      name   : 'Cap',
+      palette: {
+        cap: 'chisel:blockgold:2',
+      },
+      boxes: [
+        ['cap', 12, 6, 12, 20, 10, 20],
+      ],
+      onClick: { message: 'Shiny!' },
+    }))
+    writeFileSync(join(dir, 'trophy.json'), JSON.stringify({
+      extends : './base.json',
+      name    : 'Test Trophy',
+      boxes   : [['stone', 7, 2, 7, 25, 6, 25]],
+      emitters: [
+        { at: [6, 9, 6], block: 'glow', color: '#78f5ff' },
+        { at: [25, 9, 25], block: 'glow', color: '#78f5ff' },
+      ],
+      children: [{ extends: './child.json' }],
+      checks  : { maxTiles: 10, supportY: 6 },
+    }))
+
+    const outPath = join(dir, 'trophy.snbt')
+    const built = buildFromSpecFile(join(dir, 'trophy.json'), { out: outPath })
+    expect(built.grid).toBe(32)
+    expect(built.totalTiles).toBe(9) // metal + 4 rot4 + core + 2 emitters + cap
+    expect(built.totalWedges).toBe(4)
+    expect(built.spec.checks?.supportY).toEqual([2, 6])
+    expect(built.snbt).toContain('id:"particle_emitter"')
+    expect(built.snbt).toContain('id:"message",name:"Cap",text:"Shiny!",right:1b')
+    expect(withItemDisplayName(built.snbt, 'Custom Name')).toContain(',display:{Name:"Custom Name"}}')
+    expect(withItemDisplayName('{a:1, display:{Name:"Old"},b:2}', 'New')).toBe('{a:1, display:{Name:"New"},b:2}')
+    expect(withItemDisplayName('{a:1,display:{Name:"Old",Lore:["keep"]}}', 'New')).toBe('{a:1,display:{Name:"New",Lore:["keep"]}}')
+    expect(withItemDisplayName('{a:1,display:{Lore:["keep"]}}', 'New')).toBe('{a:1,display:{Name:"New",Lore:["keep"]}}')
+
+    // Multi-line message escaping + box-only emitter union typing
+    const ml = buildFromSpec({
+      grid    : 16,
+      palette : { s: 'minecraft:stone', g: 'randomthings:luminousblock:9' },
+      boxes   : [['s', 0, 0, 0, 4, 2, 4]],
+      emitters: [{ box: [6, 0, 6, 8, 2, 8], block: 'g', color: '#00ffff' }],
+      onClick : { message: 'Line 1\nLine 2\r\nLine 3' },
+    })
+    expect(ml.snbt).toContain('text:"Line 1\\nLine 2\\r\\nLine 3"')
+
+    // Cross-tree overlaps caught across distinct emitter branches, duplicate sibling names, and ancestor paths
+    expect(() => buildFromSpec({
+      grid    : 16,
+      palette : { s: 'minecraft:stone', g: 'randomthings:luminousblock:9' },
+      boxes   : [['s', 0, 0, 0, 2, 2, 2]],
+      emitters: [{ at: [6, 0, 6], block: 'g', color: '#00ffff' }],
+      children: [{ boxes: [['s', 8, 0, 8, 10, 2, 10]], emitters: [{ at: [6, 0, 6], block: 'g', color: '#00ffff' }] }],
+    })).toThrow(/Cross-structure overlap/)
+
+    expect(() => buildFromSpec({
+      grid    : 16,
+      palette : { s: 'minecraft:stone' },
+      boxes   : [['s', 0, 0, 0, 2, 2, 2]],
+      children: [
+        { name: 'Dup', boxes: [['s', 4, 0, 4, 8, 2, 8]] },
+        { name: 'Dup', boxes: [['s', 6, 0, 6, 10, 2, 10]] },
+      ],
+    })).toThrow(/Cross-structure overlap/)
+
+    // Child grid mismatch and child checks are rejected
+    expect(() => buildFromSpec({
+      grid    : 32,
+      palette : { s: 'minecraft:stone' },
+      boxes   : [['s', 0, 0, 0, 4, 2, 4]],
+      children: [{ grid: 16, boxes: [['s', 6, 0, 6, 8, 2, 8]] }],
+    })).toThrow(/grid=16 does not match parent grid=32/)
+
+    expect(() => buildFromSpec({
+      grid    : 16,
+      palette : { s: 'minecraft:stone' },
+      boxes   : [['s', 0, 0, 0, 4, 2, 4]],
+      children: [{ boxes: [['s', 6, 0, 6, 8, 2, 8]], checks: { maxTiles: 1 } }],
+    })).toThrow(/defines "checks"/)
+
+    // validateSpecShape rejects bad value types
+    expect(() => buildFromSpec({ extends: '   ' })).toThrow(/expected non-empty string/)
+    expect(() => buildFromSpec({ palette: { a: 123 } } as never)).toThrow(/expected non-empty blockId string/)
+    expect(() => buildFromSpec({ boxes: 'nope' } as never)).toThrow(/expected array/)
+    expect(() => buildFromSpec({ checks: { supportY: '12' } } as never)).toThrow(/expected non-negative integer/)
+    expect(() => buildFromSpec({ checks: { maxTiles: Number.NaN } })).toThrow(/expected non-negative integer/)
+    expect(() => buildFromSpec({ checks: { exactVolume: { s: 1.5 } } })).toThrow(/expected non-negative integer/)
+
+    // Child extends resolves BEFORE mergeChildren by inherited name (no silent drop or duplication)
+    writeFileSync(join(dir, 'baseWithChild.json'), JSON.stringify({
+      grid    : 16,
+      palette : { a: 'minecraft:stone' },
+      boxes   : [['a', 0, 0, 0, 16, 2, 16]],
+      children: [{ name: 'Top', boxes: [['a', 2, 2, 2, 4, 4, 4]] }],
+    }))
+    writeFileSync(join(dir, 'extraTop.json'), JSON.stringify({
+      name : 'Top',
+      boxes: [['a', 6, 2, 6, 8, 4, 8]],
+    }))
+    writeFileSync(join(dir, 'derivedChild.json'), JSON.stringify({
+      extends : './baseWithChild.json',
+      children: [{ extends: './extraTop.json' }],
+    }))
+    const dc = buildFromSpecFile(join(dir, 'derivedChild.json'))
+    expect(dc.totalTiles).toBe(3) // 1 base + 2 merged boxes inside single child "Top"
+    expect(dc.snbt.match(/name:"Top"/g)?.length).toBe(1)
+
+    // Unresolved extends rejected in buildFromSpec
+    expect(() => buildFromSpec({ extends: './missing.json' })).toThrow(/unresolved "extends"/)
+
+    // Unknown JSON keys, negative bounds, inverted bounds rejected
+    expect(() => buildFromSpec({ grid: 16, onclick: { sound: 'a' } } as never)).toThrow(/unknown key "onclick"/)
+    expect(() => buildFromSpec({ grid: 16, palette: { a: 'minecraft:stone' }, boxes: [['a', -1, 0, 0, 4, 2, 4]] })).toThrow(/negative coordinate/)
+    expect(() => buildFromSpec({ grid: 16, palette: { a: 'minecraft:stone' }, boxes: [['a', 4, 0, 0, 2, 2, 4]] })).toThrow(/empty or inverted/)
+
+    // Non-square rot4 equalizes canvas width/length to 32x32 so rotation center is (16,16)
+    const nonSq = buildFromSpec({
+      grid   : 16,
+      palette: { a: 'minecraft:stone' },
+      boxes  : [['a', 0, 0, 0, 32, 2, 16]],
+      rot4   : [['a', 2, 2, 2, 4, 4, 4]],
+    })
+    // [2,2]-[4,4] rotated around (16,16) reaches Z=30 (never negative Z!)
+    expect(nonSq.min[2]).toBe(0)
+    expect(nonSq.size[0]).toBe(32)
+    expect(nonSq.size[2]).toBe(30)
+
+    // checks.supportY rejects unsupported child voxel and partially overhanging upright UP_* wedge
+    expect(() => buildFromSpec({
+      grid    : 16,
+      palette : { a: 'minecraft:stone' },
+      boxes   : [['a', 0, 0, 0, 4, 2, 4]],
+      children: [{ boxes: [['a', 10, 2, 10, 12, 4, 12]] }],
+      checks  : { supportY: 2 },
+    })).toThrow(/Unsupported voxel/)
+    expect(() => buildFromSpec({
+      grid   : 16,
+      palette: { a: 'minecraft:stone' },
+      boxes  : [['a', 0, 0, 0, 2, 2, 4], ['a', 0, 2, 0, 4, 4, 4, 'up_right']],
+      checks : { supportY: 2 },
+    })).toThrow(/Unsupported upright wedge/)
+
+    // checks.exactVolume resolves child-scoped palette keys & rejects ambiguous keys
+    const childKey = buildFromSpec({
+      grid    : 16,
+      palette : { a: 'minecraft:stone' },
+      boxes   : [['a', 0, 0, 0, 4, 2, 4]],
+      children: [{ palette: { gold: 'chisel:blockgold:2' }, boxes: [['gold', 0, 2, 0, 2, 4, 2]] }],
+      checks  : { exactVolume: { gold: 8 } },
+    })
+    expect(childKey.totalTiles).toBe(2)
+    expect(() => buildFromSpec({
+      grid    : 16,
+      palette : { a: 'minecraft:stone' },
+      boxes   : [['a', 0, 0, 0, 4, 2, 4]],
+      children: [{ palette: { a: 'chisel:blockgold:2' }, boxes: [['a', 0, 2, 0, 2, 4, 2]] }],
+      checks  : { exactVolume: { a: 8 } },
+    })).toThrow(/Ambiguous exactVolume key/)
+
+    // checks.maxTiles rejects over-budget specs
+    expect(() => buildFromSpec({
+      grid   : 16,
+      palette: { a: 'minecraft:stone', b: 'minecraft:dirt' },
+      boxes  : [['a', 0, 0, 0, 4, 4, 4], ['b', 4, 0, 0, 8, 4, 4]],
+      checks : { maxTiles: 1 },
+    })).toThrow(/exceeds checks\.maxTiles/)
+
+    // checks.exactVolume rejects sloped wedges
+    expect(() => buildFromSpec({
+      grid   : 16,
+      palette: { m: 'tconevo:metal_block:1' },
+      boxes  : [['m', 0, 0, 0, 4, 4, 4, 'up_front']],
+      checks : { exactVolume: { m: 64 } },
+    })).toThrow(/sloped wedges/)
+
+    // extends detects cycles and grid mismatch
+    writeFileSync(join(dir, 'cycA.json'), JSON.stringify({ extends: './cycB.json' }))
+    writeFileSync(join(dir, 'cycB.json'), JSON.stringify({ extends: './cycA.json' }))
+    expect(() => buildFromSpecFile(join(dir, 'cycA.json'))).toThrow(/Cyclic "extends"/)
+
+    writeFileSync(join(dir, 'g16.json'), JSON.stringify({ grid: 16, palette: { a: 'minecraft:stone' }, boxes: [['a', 0, 0, 0, 2, 2, 2]] }))
+    writeFileSync(join(dir, 'g32.json'), JSON.stringify({ extends: './g16.json', grid: 32 }))
+    expect(() => buildFromSpecFile(join(dir, 'g32.json'))).toThrow(/Cannot extend spec with grid=16 using grid=32/)
   })
 })

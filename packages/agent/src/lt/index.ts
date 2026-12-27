@@ -33,11 +33,40 @@ export {
   type LtVerifyResult,
 } from './client.ts'
 export {
+  type BoxTuple,
   type BuildSnbtResult,
+  type ChildOptions,
+  type EmitterDef,
+  escapeSnbtString,
+  hexToArgbInt,
   LtBuilder,
   type MaterialVolumeReport,
+  type MatKey,
+  MAX_ALLOWED_DENSITY,
+  type MessageClickDef,
+  mirrorBoxX,
+  mirrorSliceX,
+  normalizeBlockId,
+  type OnClickDef,
+  parseSliceId,
+  rotateBoxY,
+  rotateSliceY,
   SLICE_ID,
+  SLICE_ID_TO_NAME,
+  SLICE_NAME_TO_ID,
+  type SliceName,
+  type SliceRef,
+  type SoundClickDef,
   type WedgeDef,
+  withItemDisplayName,
 } from './lt-builder.ts'
 export { type DecodedPng, decodePng } from './png.ts'
+export {
+  buildFromSpec,
+  buildFromSpecFile,
+  type BuildFromSpecResult,
+  loadLtSpec,
+  type LtSpec,
+  type LtSpecChecks,
+} from './spec.ts'
 export { type ZipEntryInfo, ZipReader } from './zip.ts'
