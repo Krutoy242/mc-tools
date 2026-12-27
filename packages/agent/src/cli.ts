@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import type { Face, UVRect } from './lt/index.ts'
 import type { StudioBlocksArray, StudioStructurePayload } from './studio.ts'
 import { readFileSync, realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -23,6 +24,15 @@ import {
   takeShot,
   zsCheck,
 } from './cmd.ts'
+import {
+  boxToUV,
+  buildPaletteIndex,
+  loadClientBlockDump,
+  ltDump,
+  ltVerify,
+  queryPalette,
+  TextureAtlasIndex,
+} from './lt/index.ts'
 import {
   appendMcLog,
   collectFullStatus,
@@ -1082,6 +1092,239 @@ const studioCmd = defineCommand({
   },
 })
 
+function parseLtUv(raw?: string): UVRect | undefined {
+  if (!raw) return undefined
+  const nums = raw.split(',').map(Number)
+  if (nums.length !== 4 || nums.some(Number.isNaN)) throw new Error(`Invalid --uv=${raw}`)
+  return { u0: nums[0], v0: nums[1], u1: nums[2], v1: nums[3] }
+}
+
+function parseLtBox(raw?: string): [number, number, number, number, number, number] | undefined {
+  if (!raw) return undefined
+  const nums = raw.split(',').map(Number)
+  if (nums.length !== 6 || nums.some(Number.isNaN)) throw new Error(`Invalid --box=${raw}`)
+  return nums as [number, number, number, number, number, number]
+}
+
+const ltDumpSub = defineCommand({
+  meta: { name: 'dump', description: 'Dump all valid LittleTiles blocks & multi-layer face sprites to .cache/lt/client_block_faces.json' },
+  args: {
+    mod : { type: 'string', description: 'Optional modid filter (default all)' },
+    out : { type: 'string', description: 'Output JSON path (default .cache/lt/client_block_faces.json)' },
+    json: { type: 'boolean', description: 'Output raw JSON' },
+    cwd : { type: 'string', description: 'Game directory' },
+  },
+  async run({ args }) {
+    const gameDir = findGameDir(args.cwd)
+    const r = await ltDump({ mod: args.mod, out: args.out })
+    appendMcLog(gameDir, 'mc.lt.dump', { ok: r.ok, dumped: r.dumped, skipped: r.skipped, path: r.path, err: r.err })
+    if (args.json) {
+      out(JSON.stringify(r, null, 2))
+    }
+    else if (r.ok) {
+      out(`LT DUMP OK: ${r.dumped} blocks (skipped ${r.skipped}) -> ${r.path}`)
+    }
+    else {
+      consola.error(`lt dump failed: ${r.err ?? 'unknown error'}`)
+    }
+    if (!r.ok) process.exitCode = 1
+  },
+})
+
+const ltPaletteBuildSub = defineCommand({
+  meta: { name: 'build', description: 'Build .cache/lt/block_palette_index.json from client_block_faces.json + textures/BloomTech' },
+  args: {
+    'dump'       : { type: 'string', description: 'Input dump JSON (default .cache/lt/client_block_faces.json)' },
+    'out'        : { type: 'string', description: 'Output index JSON (default .cache/lt/block_palette_index.json)' },
+    'vanilla-jar': { type: 'string', description: 'Explicit path to Minecraft 1.12.2 client JAR' },
+    'json'       : { type: 'boolean', description: 'Output raw JSON summary' },
+    'cwd'        : { type: 'string', description: 'Game directory' },
+  },
+  run({ args }) {
+    const gameDir = findGameDir(args.cwd)
+    const dumpPath = args.dump ? resolve(gameDir, args.dump) : resolve(gameDir, '.cache/lt/client_block_faces.json')
+    const outPath = args.out ? resolve(gameDir, args.out) : resolve(gameDir, '.cache/lt/block_palette_index.json')
+    const idx = buildPaletteIndex(gameDir, dumpPath, outPath, { vanillaJar: args['vanilla-jar'] })
+    if (args.json) {
+      out(JSON.stringify({ ok: true, out: outPath, blockCount: idx.blockCount, bloomBlockCount: idx.bloomBlockCount }, null, 2))
+    }
+    else {
+      out(`Built ${outPath}: ${idx.blockCount} blocks (${idx.bloomBlockCount} BloomTech glowing)`)
+    }
+  },
+})
+
+const ltPaletteQuerySub = defineCommand({
+  meta: { name: 'query', description: 'Search LittleTiles-valid blocks by color, face/UV/box sub-region, and BloomTech glow' },
+  args: {
+    'color'      : { type: 'string', description: 'Target hex color (#RRGGBB)' },
+    'face'       : { type: 'string', description: 'Face: north|south|east|west|up|down (default north)' },
+    'uv'         : { type: 'string', description: 'UV rect u0,v0,u1,v1' },
+    'grid'       : { type: 'string', description: 'LittleTiles grid size for --box (default 32 when --box given)' },
+    'box'        : { type: 'string', description: 'LittleTiles box x0,y0,z0,x1,y1,z1' },
+    'glowing'    : { type: 'boolean', description: 'Only BloomTech glowing blocks' },
+    'animated'   : { type: 'boolean', description: 'Only animated blocks' },
+    'full-cube'  : { type: 'boolean', description: 'Only fullCube blocks' },
+    'mod'        : { type: 'string', description: 'Filter by modid' },
+    'min-bloom'  : { type: 'string', description: 'Minimum bloom coverage (0..1)' },
+    'min-light'  : { type: 'string', description: 'Minimum bloom/block light level' },
+    'max-stddev' : { type: 'string', description: 'Maximum RGB stdDev' },
+    'min-alpha'  : { type: 'string', description: 'Minimum alpha coverage (default 0.05)' },
+    'min-l'      : { type: 'string', description: 'Minimum HSL lightness (0..100)' },
+    'max-l'      : { type: 'string', description: 'Maximum HSL lightness (0..100)' },
+    'limit'      : { type: 'string', description: 'Max results (default 20)' },
+    'dump'       : { type: 'string', description: 'Input dump JSON' },
+    'index'      : { type: 'string', description: 'Input palette index JSON' },
+    'vanilla-jar': { type: 'string', description: 'Explicit path to Minecraft 1.12.2 client JAR' },
+    'json'       : { type: 'boolean', description: 'Output raw JSON' },
+    'cwd'        : { type: 'string', description: 'Game directory' },
+  },
+  run({ args }) {
+    const gameDir = findGameDir(args.cwd)
+    const dumpPath = args.dump ? resolve(gameDir, args.dump) : resolve(gameDir, '.cache/lt/client_block_faces.json')
+    const indexPath = args.index ? resolve(gameDir, args.index) : resolve(gameDir, '.cache/lt/block_palette_index.json')
+    const hits = queryPalette({
+      color     : args.color,
+      face      : (args.face as Face | undefined) ?? 'north',
+      uv        : parseLtUv(args.uv),
+      grid      : args.grid ? Number(args.grid) : (args.box ? 32 : undefined),
+      box       : parseLtBox(args.box),
+      glowing   : args.glowing,
+      animated  : args.animated,
+      fullCube  : args['full-cube'],
+      mod       : args.mod,
+      minBloom  : args['min-bloom'] ? Number(args['min-bloom']) : undefined,
+      minLight  : args['min-light'] ? Number(args['min-light']) : undefined,
+      maxStddev : args['max-stddev'] ? Number(args['max-stddev']) : undefined,
+      minAlpha  : args['min-alpha'] ? Number(args['min-alpha']) : undefined,
+      minL      : args['min-l'] ? Number(args['min-l']) : undefined,
+      maxL      : args['max-l'] ? Number(args['max-l']) : undefined,
+      limit     : args.limit ? Number(args.limit) : 20,
+      vanillaJar: args['vanilla-jar'],
+    }, gameDir, dumpPath, indexPath)
+    if (args.json) {
+      out(JSON.stringify(hits, null, 2))
+    }
+    else {
+      for (const h of hits) {
+        const tag = h.glowing
+          ? `[BLOOM:${h.bloomSource} L${h.bloomLight} cov=${Math.round(h.bloomCoverage * 100)}% ${h.bloomHex ?? ''}]`
+          : h.lightValue > 0 ? `[LIGHT:${h.lightValue}]` : ''
+        const anim = h.animated ? ' [ANIM]' : ''
+        out(`${h.blockId.padEnd(38)} ${h.hex} dE=${h.dist.toFixed(4)} L=${h.hsl[2].toFixed(1).padStart(5)} sd=${h.stdDev.toFixed(1).padStart(4)} a=${h.alphaCoverage.toFixed(2)} ${tag}${anim} (${h.sprite})`)
+      }
+    }
+  },
+})
+
+const ltPaletteInspectSub = defineCommand({
+  meta: { name: 'inspect', description: 'Inspect average color, alphaCoverage, and BloomTech overlay for one block/face/UV' },
+  args: {
+    'block'      : { type: 'positional', required: true, description: 'Block ID (<modid:block[:meta]>)' },
+    'face'       : { type: 'string', description: 'Face: north|south|east|west|up|down (default north)' },
+    'uv'         : { type: 'string', description: 'UV rect u0,v0,u1,v1' },
+    'grid'       : { type: 'string', description: 'LittleTiles grid size for --box (default 32)' },
+    'box'        : { type: 'string', description: 'LittleTiles box x0,y0,z0,x1,y1,z1' },
+    'dump'       : { type: 'string', description: 'Input dump JSON' },
+    'vanilla-jar': { type: 'string', description: 'Explicit path to Minecraft 1.12.2 client JAR' },
+    'cwd'        : { type: 'string', description: 'Game directory' },
+  },
+  run({ args }) {
+    const gameDir = findGameDir(args.cwd)
+    const dumpPath = args.dump ? resolve(gameDir, args.dump) : resolve(gameDir, '.cache/lt/client_block_faces.json')
+    const dump = loadClientBlockDump(dumpPath)
+    const entry = dump.blocks.find(b => b.id === args.block)
+    if (!entry) throw new Error(`Block "${args.block}" not found in ${dumpPath}`)
+    const face = (args.face as Face | undefined) ?? 'north'
+    const box = parseLtBox(args.box)
+    const grid = args.grid ? Number(args.grid) : 32
+    const uv = box ? boxToUV(grid, box, face) : parseLtUv(args.uv) ?? { u0: 0, v0: 0, u1: 1, v1: 1 }
+    const atlas = new TextureAtlasIndex(gameDir, { vanillaJar: args['vanilla-jar'] })
+    try {
+      out(JSON.stringify(atlas.sampleBlockFace(entry, face, uv), null, 2))
+    }
+    finally {
+      atlas.close()
+    }
+  },
+})
+
+const ltPaletteCmd = defineCommand({
+  meta       : { name: 'palette', description: 'Build and query LittleTiles block color & BloomTech palettes' },
+  subCommands: {
+    build  : ltPaletteBuildSub,
+    query  : ltPaletteQuerySub,
+    inspect: ltPaletteInspectSub,
+  },
+})
+
+const ltVerifySub = defineCommand({
+  meta: { name: 'verify', description: 'Headlessly verify a LittleTiles SNBT file and compute bag-dissolve yields' },
+  args: {
+    'file'     : { type: 'positional', required: true, description: 'Path to .snbt file' },
+    'max-boxes': { type: 'string', description: 'Optional max tile count budget' },
+    'snbt'     : { type: 'boolean', description: 'Include canonical SNBT in text output' },
+    'json'     : { type: 'boolean', description: 'Output raw JSON' },
+    'cwd'      : { type: 'string', description: 'Game directory' },
+  },
+  async run({ args }) {
+    const gameDir = findGameDir(args.cwd)
+    const filePath = resolve(gameDir, args.file)
+    const snbtText = readFileSync(filePath, 'utf8').trim()
+    const maxBoxes = args['max-boxes'] ? Number(args['max-boxes']) : 0
+    const r = await ltVerify(snbtText, { maxBoxes })
+    appendMcLog(gameDir, 'mc.lt.verify', { ok: r.ok, file: args.file, tiles: r.tiles, maxPerBlock: r.maxPerBlock, err: r.err })
+    if (args.json) {
+      out(JSON.stringify(r, null, 2))
+    }
+    else if (r.err) {
+      consola.error(`lt verify failed: ${r.err}`)
+    }
+    else {
+      out(`[LT verify] ${r.ok ? 'OK' : 'WARN'} (density=${r.densityOk} budget=${r.budgetOk} blocks=${r.blocksOk} disjoint=${r.disjointOk} vol<=512=${r.volOk} opaque=${r.opaqueOk})`)
+      out(`[LT bag] "${r.name}" grid=${r.grid} tiles=${r.tiles}${(r.slopes ?? 0) > 0 ? ` (slopes=${r.slopes})` : ''} maxPerBlock=${r.maxPerBlock}/${r.maxAllowedDensity} totalVol=${(r.totalVol ?? 0).toFixed(4)} blk`)
+      if ((r.slopes ?? 0) > 0) out('  note: sloped LittleTransformableBox dissolves as FULL AABB volume in LittleTiles')
+      if (r.blocks && r.blocks.length > 0) {
+        out('  blocks:')
+        for (const b of r.blocks) {
+          const ratio = b.volume >= 1
+            ? `1 pc = ${b.volume.toFixed(3)} blk`
+            : b.piecesPerBlock !== null
+              ? `1 blk = ${b.piecesPerBlock.toFixed(3)} pcs (ceil ${b.ceilPiecesPerBlock})`
+              : ''
+          const flags = `${b.belowBagMin ? ' [below bag min!]' : ''}${b.overBagMaxStack ? ` [> bag maxStack ${r.bagMaxStack}!]` : ''}`
+          out(`    - ${b.id}: vol=${b.volume.toFixed(6)} blk (${b.px16.toFixed(2)} px@16) | ${ratio}${flags}`)
+        }
+      }
+      else {
+        out('  blocks: none')
+      }
+      if (r.dye) {
+        out(`  dye (pureCMYKUnit=${r.pureCMYKUnit}): black=${r.dye.black} cyan=${r.dye.cyan} magenta=${r.dye.magenta} yellow=${r.dye.yellow}`)
+      }
+      else {
+        out('  dye: none')
+      }
+      if (r.invalidBlocks && r.invalidBlocks.length > 0) {
+        out(`  invalidBlocks: ${r.invalidBlocks.join(', ')}`)
+      }
+      if (args.snbt && r.snbt) {
+        out(`[LT snbt] ${r.snbt}`)
+      }
+    }
+    if (!r.ok || r.err) process.exitCode = 1
+  },
+})
+
+const ltCmd = defineCommand({
+  meta       : { name: 'lt', description: 'LittleTiles block dumping, BloomTech/color palette queries, and headless SNBT verification' },
+  subCommands: {
+    dump   : ltDumpSub,
+    palette: ltPaletteCmd,
+    verify : ltVerifySub,
+  },
+})
+
 export const mcMain = defineCommand({
   meta: {
     name       : 'mc',
@@ -1102,6 +1345,7 @@ export const mcMain = defineCommand({
     shot  : shotCmd,
     zs    : zsCmd,
     studio: studioCmd,
+    lt    : ltCmd,
     perf  : perfCmd,
   },
 })
@@ -1135,6 +1379,22 @@ const VALUE_FLAGS = new Set([
   '--rcst',
   '--lt',
   '--blocks',
+  '--mod',
+  '--dump',
+  '--index',
+  '--vanilla-jar',
+  '--color',
+  '--uv',
+  '--grid',
+  '--box',
+  '--min-bloom',
+  '--min-light',
+  '--max-stddev',
+  '--min-alpha',
+  '--min-l',
+  '--max-l',
+  '--limit',
+  '--max-boxes',
 ])
 
 const CMD_VALUE_FLAGS = new Set(['--timeout', '--cwd'])
@@ -1146,8 +1406,11 @@ export function preprocessArgv(rawArgv: string[]): string[] {
   let idx = 0
   if (idx < args.length && !args[idx].startsWith('-')) {
     head.push(args[idx++])
-    if ((head[0] === 'zs' || head[0] === 'studio') && idx < args.length && !args[idx].startsWith('-')) {
+    if ((head[0] === 'zs' || head[0] === 'studio' || head[0] === 'lt') && idx < args.length && !args[idx].startsWith('-')) {
       head.push(args[idx++])
+      if (head[0] === 'lt' && head[1] === 'palette' && idx < args.length && !args[idx].startsWith('-')) {
+        head.push(args[idx++])
+      }
     }
   }
   const isCmd = head[0] === 'cmd'

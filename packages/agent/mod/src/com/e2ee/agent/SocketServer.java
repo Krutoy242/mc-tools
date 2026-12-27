@@ -198,7 +198,7 @@ public class SocketServer {
             java.util.Arrays.asList(
                 "ping", "state", "perf", "pos", "block", "trace",
                 "nbt", "inv", "winv", "fields", "methods", "regdump",
-                "stackname", "cursorstate", "cursorslot", "shot"
+                "stackname", "cursorstate", "cursorslot", "shot", "ltverify"
             )));
 
     private static Map<String, Handler> handlers() {
@@ -264,6 +264,8 @@ public class SocketServer {
             !hasVal(req, "modloaded") || rb(req, "modloaded")));
         m.put("perf", req -> PerfMonitor.handle(req));
         m.put("studio", req -> StudioOps.handle(req));
+        m.put("ltdump", req -> LittleTilesOps.dump(req));
+        m.put("ltverify", req -> LittleTilesOps.verify(req));
         return java.util.Collections.unmodifiableMap(m);
     }
 
@@ -280,7 +282,7 @@ public class SocketServer {
         long t0 = System.nanoTime();
         boolean trackPerf = "cmd".equals(cmd) || "zscheck".equals(cmd)
             || "join".equals(cmd) || "reset".equals(cmd) || "regdump".equals(cmd)
-            || "studio".equals(cmd);
+            || "studio".equals(cmd) || "ltdump".equals(cmd) || "ltverify".equals(cmd);
         PerfMonitor.Snap perfBefore = trackPerf ? PerfMonitor.mark() : null;
         try {
             JsonElement res = h.run(req);
@@ -303,7 +305,8 @@ public class SocketServer {
                         if ("cmd".equals(k)) {
                             continue;
                         }
-                        if ("studio".equals(cmd) && ("structure".equals(k) || "blocks".equals(k) || "lt".equals(k))) {
+                        if (("studio".equals(cmd) && ("structure".equals(k) || "blocks".equals(k) || "lt".equals(k)))
+                            || ("ltverify".equals(cmd) && "snbt".equals(k))) {
                             argsCopy.addProperty(k, "<omitted>");
                             continue;
                         }

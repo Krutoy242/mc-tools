@@ -257,7 +257,7 @@ instance manifest or `mods/`.
 
 #### `packages/agent/`
 
-Java 8 Forge companion mod (`mod/`) plus Node socket client (`src/client.ts`, `src/cmd.ts`) and `citty` CLI (`src/cli.ts`, invoked via `pnpm mc`). Drives the live client over `127.0.0.1:6488` without ProbeZS/ZS bridges.
+Java 8 Forge companion mod (`mod/`) plus Node socket client (`src/client.ts`, `src/cmd.ts`), offline LittleTiles builder/palette (`src/lt/`), and `citty` CLI (`src/cli.ts`, invoked via `pnpm mc`). Drives the live client over `127.0.0.1:6488` without ProbeZS/ZS bridges.
 
 **Invariant:** `private: true` and never published to npm; all Minecraft reflection inside `mod/` uses `ObfuscationReflectionHelper` / `stable_39` SRG names so `mod/build.sh` compiles with plain `javac` without Gradle.
 

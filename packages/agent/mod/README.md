@@ -51,7 +51,7 @@ pnpm reducer ready --wait
 All live client automation goes directly through `e2ee-agent` (`pnpm mc ...`) — no ProbeZS ZS bridge is required or installed.
 
 - **Boot world descriptor**: Launcher writes `<gameDir>/e2ee-world.json` defaulting to `TEST_E2EE_FLAT` recreated fresh (`WorldType.FLAT`, `SURVIVAL`, `NORMAL`, `doMobSpawning=false`, commands enabled) unless `--world <name>`, `--no-recreate`, or `--menu` is requested; `ready` requires a live player settled for 2 seconds in-world (`--menu` for main menu).
-- **CLI commands**: `pnpm mc status`, `pnpm mc join [world]`, `pnpm mc cmd "<command>"`, `pnpm mc nbt <block|entity|item>`, `pnpm mc inv`, `pnpm mc give`, `pnpm mc take`, `pnpm mc reset [--radius N|--recreate]`, `pnpm mc look <x> <y> <z> [--lock|--unlock]`, `pnpm mc click <left|right> [--at x,y,z] [--hold N] [--sneak]`, `pnpm mc shot`, and `pnpm mc zs check|reload`.
+- **CLI commands**: `pnpm mc status`, `pnpm mc join [world]`, `pnpm mc cmd "<command>"`, `pnpm mc nbt <block|entity|item>`, `pnpm mc inv`, `pnpm mc give`, `pnpm mc take`, `pnpm mc reset [--radius N|--recreate]`, `pnpm mc look <x> <y> <z> [--lock|--unlock]`, `pnpm mc click <left|right> [--at x,y,z] [--hold N] [--sneak]`, `pnpm mc shot`, `pnpm mc zs check|reload`, `pnpm mc studio setup|shot|render|clear`, and `pnpm mc lt dump|palette|verify`.
 - **Screenshots**: `state` defaults to `shot: false` so polling stays cheap; run `pnpm mc shot` (or `{ "cmd": "state", "shot": true }` / `{ "cmd": "shot", "temp": true }`) to capture `<gameDir>/.cache/e2ee-agent/screen.png`. When pointing a reduced mod set at an existing full-pack save (`--world`), use a throwaway copy so missing-registry-entries confirmation never strips your main save.
 
 ## Protocol (line JSON over 127.0.0.1:6488, one command per connection)
@@ -88,6 +88,8 @@ All live client automation goes directly through `e2ee-agent` (`pnpm mc ...`) �
 | `{"cmd":"inv"}` / `"give"` / `"take"` | query inventory or give/take items with compact `items` snapshot logging |
 | `{"cmd":"reset","radius":32}` | fast in-place flat arena reset (`recreate:true` for full save wipe + rejoin) |
 | `{"cmd":"zscheck"}` | live ZenUtils compile + ASM `CheckClassAdapter` + JVM classloader link + `#modloaded` + `#loader mixin` check |
+| `{"cmd":"ltdump","mod":"all","out":".cache/lt/client_block_faces.json"}` | dumps all `LittleAction.isBlockValid` blocks, multi-layer face sprites (including CTM/BLOOM quads), and `IBlockColor` tints on the client thread directly to JSON |
+| `{"cmd":"ltverify","snbt":"...","maxBoxes":0}` | headless LittleTiles SNBT check: density, overlaps, `isBlockValid`, survival caps, `<littletiles:container>` bag-dissolve yields, and canonical SNBT |
 | `{"cmd":"nopause"}` | disable pause-on-focus-loss (the F3+P flag) for headless tests |
 
 World source order (boot auto-join fires only when one of these exists; `E2EE_MENU=1` stays at the main menu): `<gameDir>/e2ee-world.json` (written fresh before every launch by `@mctools/reducer` and consumed on join) → `E2EE_FORCE_WORLD` env → legacy `e2ee-world.txt`; an explicit socket `join` defaults to `TEST_E2EE_FLAT`.
