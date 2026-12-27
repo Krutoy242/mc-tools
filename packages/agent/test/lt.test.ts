@@ -67,6 +67,12 @@ describe('lt tools', () => {
     expect(boxToUV(32, [-2, 0, 0, 0, 4, 1], 'south')).toEqual({ u0: 0.9375, v0: 0.875, u1: 1, v1: 1 })
   })
 
+  it('flips V along Z for down face while keeping up face unflipped', () => {
+    expect(boxToUV(32, [0, 0, 2, 4, 1, 6], 'up')).toEqual({ u0: 0, v0: 0.0625, u1: 0.125, v1: 0.1875 })
+    expect(boxToUV(32, [0, 0, 2, 4, 1, 6], 'down')).toEqual({ u0: 0, v0: 0.8125, u1: 0.125, v1: 0.9375 })
+    expect(boxToUV(32, [0, 0, 32, 4, 1, 34], 'down')).toEqual({ u0: 0, v0: 0.9375, u1: 0.125, v1: 1 })
+  })
+
   it('computes continuous alphaCoverage for semi-transparent glass and composites multi-layer quads', () => {
     const dir = makeTempDir()
     const texDir = join(dir, 'resources', 'assets', 'testmod', 'textures', 'blocks')

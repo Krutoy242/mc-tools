@@ -568,6 +568,7 @@ final class StudioOps {
         setRule.invoke(gr, "doWeatherCycle", "false");
         setRule.invoke(gr, "doMobSpawning", "false");
 
+        LittleTilesCompat.destroyServerAnimationsInBox(world, stageBox);
         List<Object> loaded = (List<Object>) ObfuscationReflectionHelper.getPrivateValue(
             (Class) cls("net.minecraft.world.World"), world, "field_72996_f");
         Class<?> playerCls = cls("net.minecraft.entity.player.EntityPlayer");
@@ -584,6 +585,7 @@ final class StudioOps {
             if (ex >= stageBox[0] - 8 && ex <= stageBox[3] + 8
                 && ey >= stageBox[1] - 8 && ey <= stageBox[4] + 16
                 && ez >= stageBox[2] - 8 && ez <= stageBox[5] + 8) {
+                LittleTilesCompat.notifyAnimationRemoved(e);
                 removeEntity.invoke(world, e);
             }
         }
@@ -1285,9 +1287,10 @@ final class StudioOps {
         final int reqPad = hasPad ? Math.max(0, (int) SocketServer.rn(req, "pad")) : -1;
         final int[] tight = struct != null ? tightBounds(struct) : null;
 
-        return Mc.syncServer(server, new Callable<JsonObject>() {
+        // Phase 1 (server): clear old stage, build backdrop, and destroy previous server animations.
+        final Object[] prep = Mc.syncServer(server, new Callable<Object[]>() {
             @Override
-            public JsonObject call() throws Exception {
+            public Object[] call() throws Exception {
                 Object world = Mc.worldServerForPlayer(server);
                 Object sp = Mc.serverPlayer(server);
                 if (world == null || sp == null) {
@@ -1337,22 +1340,16 @@ final class StudioOps {
                 Class<?> stateCls = cls("net.minecraft.block.state.IBlockState");
                 Class<?> posCls = cls("net.minecraft.util.math.BlockPos");
                 Class<?> mposCls = cls("net.minecraft.util.math.BlockPos$MutableBlockPos");
-                Constructor<?> immPosCtor = posCls.getConstructor(int.class, int.class, int.class);
                 Method getBlock = blockCls.getMethod("func_149684_b", String.class);
                 Method defState = blockCls.getMethod("func_176223_P");
                 Method fromMeta = blockCls.getMethod("func_176203_a", int.class);
-                Method getState = world.getClass().getMethod("func_180495_p", posCls);
                 Method setState = world.getClass().getMethod("func_180501_a", posCls, stateCls, int.class);
                 Method removeTe = world.getClass().getMethod("func_175713_t", posCls);
-                Method getTe = world.getClass().getMethod("func_175625_s", posCls);
-                Method setTe = world.getClass().getMethod("func_175690_a", posCls, cls("net.minecraft.tileentity.TileEntity"));
-                Method notifyUpdate = world.getClass().getMethod("func_184138_a", posCls, stateCls, stateCls, int.class);
                 Object mpos = mposCls.getConstructor(int.class, int.class, int.class).newInstance(0, 0, 0);
                 Method setPos = mposCls.getMethod("func_181079_c", int.class, int.class, int.class);
 
                 Object airState = defState.invoke(getBlock.invoke(null, "minecraft:air"));
                 Object concrete = getBlock.invoke(null, "minecraft:concrete");
-                // Light gray (8) + white (0) avoids crushing dark blocks into near-black concave shadows.
                 Object darkState = concrete != null ? fromMeta.invoke(concrete, Integer.valueOf(8)) : defState.invoke(getBlock.invoke(null, "minecraft:wool"));
                 Object lightState = concrete != null ? fromMeta.invoke(concrete, Integer.valueOf(0)) : defState.invoke(getBlock.invoke(null, "minecraft:wool"));
 
@@ -1360,13 +1357,10 @@ final class StudioOps {
                 if (oldStage != null) {
                     clearBox(world, mpos, setPos, setState, removeTe, airState, oldStage);
                 }
-                // Clear only interior; buildBackdrop overwrites the floor and walls directly.
                 clearBox(world, mpos, setPos, setState, removeTe, airState,
                     new int[] {x0, y0, z0, x0 + intW - 1, y0 + intH - 1, z0 + intL - 1});
                 buildBackdrop(world, mpos, setPos, setState, removeTe, darkState, lightState, x0, y0, z0, intW, intH, intL);
-                lastStageBox = newStageBox;
-                lastWorldFolder = Mc.activeWorldFolderSafe();
-                lastDirtyUnionBox = oldStage != null
+                int[] dirtyBox = oldStage != null
                     ? new int[] {
                         Math.min(oldStage[0], newStageBox[0]),
                         Math.min(oldStage[1], newStageBox[1]),
@@ -1376,7 +1370,64 @@ final class StudioOps {
                         Math.max(oldStage[5], newStageBox[5]),
                     }
                     : newStageBox;
-                enforceEnvironmentAndFlight(world, sp, newStageBox);
+                lastStageBox = newStageBox;
+                lastWorldFolder = Mc.activeWorldFolderSafe();
+                lastDirtyUnionBox = dirtyBox;
+                enforceEnvironmentAndFlight(world, sp, dirtyBox);
+                return new Object[] {
+                    ltBounds,
+                    new int[] {x0, y0, z0, intW, intH, intL, objOffX, objOffY, objOffZ},
+                    oldStage,
+                    newStageBox,
+                    dirtyBox,
+                    Integer.valueOf(contentW),
+                };
+            }
+        }, 60_000L);
+
+        // Phase 2 (client): purge stale client animations and particles AFTER server teardown and BEFORE placement.
+        final int[] dirtyBox = (int[]) prep[4];
+        Mc.sync(new Callable<Void>() {
+            @Override
+            public Void call() {
+                LittleTilesCompat.destroyClientAnimationsInBox(dirtyBox);
+                try {
+                    LittleTilesCompat.clearClientParticles(fMcWorld.get(Mc.minecraft()));
+                } catch (Throwable ignored) {
+                }
+                return null;
+            }
+        }, 3000L);
+
+        // Phase 3 (server): place new structure cleanly without racing the old stage's animations.
+        return Mc.syncServer(server, new Callable<JsonObject>() {
+            @Override
+            public JsonObject call() throws Exception {
+                Object world = Mc.worldServerForPlayer(server);
+                Object sp = Mc.serverPlayer(server);
+                if (world == null || sp == null) {
+                    throw new IllegalStateException("world/player missing on integrated server");
+                }
+                LittleTilesCompat.Bounds ltBounds = (LittleTilesCompat.Bounds) prep[0];
+                int[] dims = (int[]) prep[1];
+                int x0 = dims[0], y0 = dims[1], z0 = dims[2];
+                int intW = dims[3], intH = dims[4], intL = dims[5];
+                int objOffX = dims[6], objOffY = dims[7], objOffZ = dims[8];
+                int[] oldStage = (int[]) prep[2];
+                int[] newStageBox = (int[]) prep[3];
+
+                Class<?> blockCls = cls("net.minecraft.block.Block");
+                Class<?> stateCls = cls("net.minecraft.block.state.IBlockState");
+                Class<?> posCls = cls("net.minecraft.util.math.BlockPos");
+                Constructor<?> immPosCtor = posCls.getConstructor(int.class, int.class, int.class);
+                Method getBlock = blockCls.getMethod("func_149684_b", String.class);
+                Method defState = blockCls.getMethod("func_176223_P");
+                Method fromMeta = blockCls.getMethod("func_176203_a", int.class);
+                Method getState = world.getClass().getMethod("func_180495_p", posCls);
+                Method setState = world.getClass().getMethod("func_180501_a", posCls, stateCls, int.class);
+                Method getTe = world.getClass().getMethod("func_175625_s", posCls);
+                Method setTe = world.getClass().getMethod("func_175690_a", posCls, cls("net.minecraft.tileentity.TileEntity"));
+                Method notifyUpdate = world.getClass().getMethod("func_184138_a", posCls, stateCls, stateCls, int.class);
 
                 int blocksPlaced = 0;
                 int tesApplied = 0;
@@ -1703,9 +1754,21 @@ final class StudioOps {
                 Object mpos = mposCls.getConstructor(int.class, int.class, int.class).newInstance(0, 0, 0);
                 Method setPos = mposCls.getMethod("func_181079_c", int.class, int.class, int.class);
                 clearBox(world, mpos, setPos, setState, removeTe, airState, box);
+                LittleTilesCompat.destroyServerAnimationsInBox(world, box);
                 return null;
             }
         }, 30_000L);
+        Mc.sync(new Callable<Void>() {
+            @Override
+            public Void call() {
+                LittleTilesCompat.destroyClientAnimationsInBox(box);
+                try {
+                    LittleTilesCompat.clearClientParticles(fMcWorld.get(Mc.minecraft()));
+                } catch (Throwable ignored) {
+                }
+                return null;
+            }
+        }, 3000L);
         lastStageBox = null;
         lastInterior = null;
         lastObjectBounds = null;

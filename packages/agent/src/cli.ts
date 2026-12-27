@@ -583,7 +583,7 @@ const lookCmd = defineCommand({
     at    : { type: 'string', description: 'Target block coordinates x,y,z (alternative to positional x y z)' },
     yaw   : { type: 'string', description: 'Explicit yaw' },
     pitch : { type: 'string', description: 'Explicit pitch' },
-    face  : { type: 'string', description: 'Block face offset: center|up|down|north|south|west|east', default: 'center' },
+    face  : { type: 'string', description: 'Block face offset: center|exact|up|down|north|south|west|east (omitted: exact for fractional coords, center for integer block coords)' },
     lock  : { type: 'boolean', description: 'Persist gaze lock onto this block every client tick', default: false },
     unlock: { type: 'boolean', description: 'Clear persistent per-tick gaze lock', default: false },
     json  : { type: 'boolean', description: 'Output JSON', default: false },
@@ -597,7 +597,8 @@ const lookCmd = defineCommand({
       out(args.json ? JSON.stringify(r, null, 2) : `LOOK UNLOCKED (locked=${str(r.locked)})`)
       return
     }
-    const req: Parameters<typeof lookAt>[0] = { face: args.face, lock: args.lock }
+    const req: Parameters<typeof lookAt>[0] = { lock: args.lock }
+    if (args.face) req.face = args.face
     if (args.at) {
       const [x, y, z] = parseCoordTriple(args.at)
       req.x = x
@@ -640,7 +641,7 @@ const clickCmd = defineCommand({
     button: { type: 'positional', required: true, description: 'left | right | 0 | 1' },
     hold  : { type: 'string', description: 'Hold duration in ticks (default 1)' },
     at    : { type: 'string', description: 'Optional block coordinates x,y,z to aim at before clicking' },
-    face  : { type: 'string', description: 'Block face offset if --at is set (center|up|down|north|south|west|east)', default: 'center' },
+    face  : { type: 'string', description: 'Block face offset if --at is set (center|exact|up|down|north|south|west|east)' },
     sneak : { type: 'boolean', description: 'Hold sneak while clicking', default: false },
     json  : { type: 'boolean', description: 'Output JSON', default: false },
     cwd   : { type: 'string', description: 'Game directory override' },
@@ -654,9 +655,9 @@ const clickCmd = defineCommand({
     const req: Parameters<typeof clickMouse>[0] = {
       button   : rawBtn === '0' || rawBtn === 'left' || rawBtn === 'lmb' ? 'left' : 'right',
       holdTicks: args.hold ? parseNum(args.hold, '--hold') : 1,
-      face     : args.face,
       sneak    : args.sneak,
     }
+    if (args.face) req.face = args.face
     if (args.at) {
       const [x, y, z] = parseCoordTriple(args.at)
       req.x = x

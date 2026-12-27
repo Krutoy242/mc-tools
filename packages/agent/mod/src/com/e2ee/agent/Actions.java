@@ -1464,6 +1464,9 @@ final class Actions {
 
     private static double[] faceOffsets(String face) {
         String f = face == null ? "center" : face.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("exact".equals(f) || "none".equals(f) || "raw".equals(f)) {
+            return new double[] {0.0, 0.0, 0.0};
+        }
         if ("up".equals(f) || "top".equals(f)) {
             return new double[] {0.5, 0.95, 0.5};
         }
@@ -1485,6 +1488,23 @@ final class Actions {
         return new double[] {0.5, 0.5, 0.5};
     }
 
+    private static double[] resolveCoordOffsets(double x, double y, double z, String face) {
+        String f = face == null ? "" : face.trim().toLowerCase(java.util.Locale.ROOT);
+        boolean hasFraction = (x != Math.floor(x)) || (y != Math.floor(y)) || (z != Math.floor(z));
+        if (hasFraction && f.isEmpty()) {
+            return new double[] {0.0, 0.0, 0.0};
+        }
+        return faceOffsets(f.isEmpty() ? "center" : f);
+    }
+
+    private static boolean isExactFace(double[] off, String face) {
+        if (off[0] != 0.0 || off[1] != 0.0 || off[2] != 0.0) {
+            return false;
+        }
+        String f = face == null ? "" : face.trim().toLowerCase(java.util.Locale.ROOT);
+        return f.isEmpty() || "exact".equals(f) || "none".equals(f) || "raw".equals(f);
+    }
+
     static JsonObject look(final JsonObject req) throws Exception {
         if (SocketServer.rb(req, "unlock")) {
             return lookunlock();
@@ -1498,10 +1518,15 @@ final class Actions {
             return SocketServer.err("look requires (x, y, z) or (yaw, pitch) or unlock:true");
         }
         final boolean lock = SocketServer.rb(req, "lock");
-        final double[] off = faceOffsets(SocketServer.rs(req, "face"));
-        final double rx = hasCoords ? SocketServer.rn(req, "x") + off[0] : 0;
-        final double ry = hasCoords ? SocketServer.rn(req, "y") + off[1] : 0;
-        final double rz = hasCoords ? SocketServer.rn(req, "z") + off[2] : 0;
+        final double rawX = hasCoords ? SocketServer.rn(req, "x") : 0;
+        final double rawY = hasCoords ? SocketServer.rn(req, "y") : 0;
+        final double rawZ = hasCoords ? SocketServer.rn(req, "z") : 0;
+        final String faceArg = SocketServer.rs(req, "face");
+        final double[] off = hasCoords ? resolveCoordOffsets(rawX, rawY, rawZ, faceArg) : new double[] {0, 0, 0};
+        final boolean useExact = hasCoords && isExactFace(off, faceArg);
+        final double rx = (useExact ? rawX : Math.floor(rawX)) + off[0];
+        final double ry = (useExact ? rawY : Math.floor(rawY)) + off[1];
+        final double rz = (useExact ? rawZ : Math.floor(rawZ)) + off[2];
         final double yaw = hasYawPitch ? SocketServer.rn(req, "yaw") : 0;
         final double pitch = hasYawPitch ? SocketServer.rn(req, "pitch") : 0;
 
@@ -1605,13 +1630,18 @@ final class Actions {
             && req.has("y") && !req.get("y").isJsonNull()
             && req.has("z") && !req.get("z").isJsonNull();
 
-        final double[] off = faceOffsets(SocketServer.rs(req, "face"));
-        final double targetX = hasCoords ? SocketServer.rn(req, "x") + off[0] : 0;
-        final double targetY = hasCoords ? SocketServer.rn(req, "y") + off[1] : 0;
-        final double targetZ = hasCoords ? SocketServer.rn(req, "z") + off[2] : 0;
-        final int blockX = hasCoords ? (int) Math.floor(SocketServer.rn(req, "x")) : 0;
-        final int blockY = hasCoords ? (int) Math.floor(SocketServer.rn(req, "y")) : 0;
-        final int blockZ = hasCoords ? (int) Math.floor(SocketServer.rn(req, "z")) : 0;
+        final double rawX = hasCoords ? SocketServer.rn(req, "x") : 0;
+        final double rawY = hasCoords ? SocketServer.rn(req, "y") : 0;
+        final double rawZ = hasCoords ? SocketServer.rn(req, "z") : 0;
+        final String faceArg = SocketServer.rs(req, "face");
+        final double[] off = hasCoords ? resolveCoordOffsets(rawX, rawY, rawZ, faceArg) : new double[] {0, 0, 0};
+        final boolean useExact = hasCoords && isExactFace(off, faceArg);
+        final double targetX = (useExact ? rawX : Math.floor(rawX)) + off[0];
+        final double targetY = (useExact ? rawY : Math.floor(rawY)) + off[1];
+        final double targetZ = (useExact ? rawZ : Math.floor(rawZ)) + off[2];
+        final int blockX = hasCoords ? (int) Math.floor(rawX) : 0;
+        final int blockY = hasCoords ? (int) Math.floor(rawY) : 0;
+        final int blockZ = hasCoords ? (int) Math.floor(rawZ) : 0;
 
         int aimDelay = 1;
         if (hasCoords) {

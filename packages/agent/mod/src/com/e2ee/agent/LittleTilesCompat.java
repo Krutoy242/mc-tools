@@ -28,6 +28,17 @@ final class LittleTilesCompat {
     private static Field fRmBuilding;
     private static Constructor<?> posCtor;
     private static Method mGetTe;
+    private static boolean animRefResolved = false;
+    private static Class<?> animCls;
+    private static Class<?> wahCls;
+    private static Field fWahClient;
+    private static Method mWahGetHandler;
+    private static Field fOpenDoors;
+    private static Method mAnimDestroyNotify;
+    private static Method mAnimDestroyClient;
+    private static Method mAnimMarkRemoved;
+    private static Method mEntityGetBb;
+    private static Field fAnimFakeWorld;
 
     private LittleTilesCompat() {
     }
@@ -148,6 +159,234 @@ final class LittleTilesCompat {
         } catch (Throwable t) {
             warnOnce("render reflection init failed: " + t);
         }
+    }
+
+    private static synchronized void resolveAnimRefs() {
+        if (animRefResolved) {
+            return;
+        }
+        animRefResolved = true;
+        try {
+            animCls = Class.forName("com.creativemd.littletiles.common.entity.EntityAnimation");
+            wahCls = Class.forName("com.creativemd.littletiles.common.world.WorldAnimationHandler");
+            fWahClient = wahCls.getField("client");
+            mWahGetHandler = wahCls.getMethod("getHandler", Class.forName("net.minecraft.world.World"));
+            Class<?> lahCls = Class.forName("com.creativemd.littletiles.common.world.LittleAnimationHandler");
+            fOpenDoors = lahCls.getField("openDoors");
+            mAnimDestroyNotify = animCls.getMethod("destroyAndNotify");
+            mAnimDestroyClient = animCls.getMethod("destroyAnimation");
+            mAnimMarkRemoved = animCls.getMethod("markRemoved");
+            mEntityGetBb = Mc.entityClass().getMethod("func_174813_aQ");
+            fAnimFakeWorld = animCls.getField("fakeWorld");
+        } catch (Throwable t) {
+            warnOnce("animation reflection init failed: " + t);
+        }
+    }
+
+    static boolean isEntityAnimation(Object entity) {
+        if (!isLoaded() || entity == null) {
+            return false;
+        }
+        resolveAnimRefs();
+        return animCls != null && animCls.isInstance(entity);
+    }
+
+    private static boolean animInBox(Object anim, int[] box) {
+        double ex = Mc.d(anim, "field_70165_t");
+        double ey = Mc.d(anim, "field_70163_u");
+        double ez = Mc.d(anim, "field_70161_v");
+        if (ex >= box[0] - 8 && ex <= box[3] + 8
+            && ey >= box[1] - 8 && ey <= box[4] + 16
+            && ez >= box[2] - 8 && ez <= box[5] + 8) {
+            return true;
+        }
+        try {
+            Object bb = mEntityGetBb.invoke(anim);
+            if (bb != null) {
+                Class<?> c = bb.getClass();
+                double minX = c.getField("field_72340_a").getDouble(bb);
+                double minY = c.getField("field_72338_b").getDouble(bb);
+                double minZ = c.getField("field_72339_c").getDouble(bb);
+                double maxX = c.getField("field_72336_d").getDouble(bb);
+                double maxY = c.getField("field_72337_e").getDouble(bb);
+                double maxZ = c.getField("field_72334_f").getDouble(bb);
+                return maxX >= box[0] - 8 && minX <= box[3] + 8
+                    && maxY >= box[1] - 8 && minY <= box[4] + 16
+                    && maxZ >= box[2] - 8 && minZ <= box[5] + 8;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    static void destroyServerAnimationsInBox(Object serverWorld, int[] box) {
+        if (!isLoaded() || serverWorld == null || box == null) {
+            return;
+        }
+        resolveAnimRefs();
+        if (mWahGetHandler == null || fOpenDoors == null) {
+            return;
+        }
+        try {
+            Method removeEntity = serverWorld.getClass().getMethod("func_72900_e", Mc.entityClass());
+            Object handler = mWahGetHandler.invoke(null, serverWorld);
+            if (handler != null) {
+                List<?> doors = (List<?>) fOpenDoors.get(handler);
+                for (Object door : new ArrayList<Object>(doors)) {
+                    if (door != null && animInBox(door, box)) {
+                        try {
+                            mAnimDestroyNotify.invoke(door);
+                        } catch (Throwable ignored) {
+                        }
+                        try {
+                            removeEntity.invoke(serverWorld, door);
+                        } catch (Throwable ignored) {
+                        }
+                        doors.remove(door);
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            warnOnce("destroyServerAnimationsInBox failed: " + t);
+        }
+    }
+
+    static void destroyClientAnimationsInBox(int[] box) {
+        if (!isLoaded() || box == null) {
+            return;
+        }
+        resolveAnimRefs();
+        if (fWahClient == null || fOpenDoors == null) {
+            return;
+        }
+        try {
+            Object handler = fWahClient.get(null);
+            if (handler == null) {
+                return;
+            }
+            List<?> doors = (List<?>) fOpenDoors.get(handler);
+            for (Object door : new ArrayList<Object>(doors)) {
+                if (door != null && animInBox(door, box)) {
+                    try {
+                        mAnimDestroyClient.invoke(door);
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        mAnimMarkRemoved.invoke(door);
+                    } catch (Throwable ignored) {
+                    }
+                    doors.remove(door);
+                }
+            }
+        } catch (Throwable t) {
+            warnOnce("destroyClientAnimationsInBox failed: " + t);
+        }
+    }
+
+    static void notifyAnimationRemoved(Object entity) {
+        if (isEntityAnimation(entity) && mAnimDestroyNotify != null) {
+            try {
+                mAnimDestroyNotify.invoke(entity);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    static void clearClientParticles(Object clientWorld) {
+        if (clientWorld == null) {
+            return;
+        }
+        try {
+            Object mc = Mc.minecraft();
+            if (mc == null) {
+                return;
+            }
+            Field erField = mc.getClass().getField("field_71452_i");
+            Object er = erField.get(mc);
+            if (er != null) {
+                er.getClass().getMethod("func_78870_a", Class.forName("net.minecraft.world.World")).invoke(er, clientWorld);
+            }
+        } catch (Throwable t) {
+            warnOnce("clearClientParticles failed: " + t);
+        }
+    }
+
+    private static String checkAnimReady(Object door) {
+        if (fAnimFakeWorld == null || ltTeCls == null) {
+            return null;
+        }
+        try {
+            Object fw = fAnimFakeWorld.get(door);
+            if (fw == null) {
+                return "lt:anim-fakeWorld-null";
+            }
+            Field fTes = Class.forName("net.minecraft.world.World").getField("field_147482_g");
+            List<?> tes = (List<?>) fTes.get(fw);
+            if (tes == null || tes.isEmpty()) {
+                return "lt:anim-tes-empty";
+            }
+            for (int i = 0; i < tes.size(); i++) {
+                Object te = tes.get(i);
+                if (te == null || !ltTeCls.isInstance(te)) {
+                    continue;
+                }
+                Object rm = fTeRender.get(te);
+                if (rm != null) {
+                    if (Boolean.TRUE.equals(mRmIsInQueue.invoke(rm))) {
+                        return "lt:anim-rm-inQueue";
+                    }
+                    if (fRmQueued.getBoolean(rm)) {
+                        return "lt:anim-rm-queued";
+                    }
+                    if (fRmBuilding.getBoolean(rm)) {
+                        return "lt:anim-rm-building";
+                    }
+                }
+            }
+            return null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String clientAnimationUnreadyAt(int x, int y, int z, boolean requirePresent) {
+        resolveAnimRefs();
+        if (fWahClient == null || fOpenDoors == null || mEntityGetBb == null) {
+            return requirePresent ? "lt:anim-unavailable" : null;
+        }
+        try {
+            Object handler = fWahClient.get(null);
+            if (handler == null) {
+                return requirePresent ? "lt:anim-handler-null" : null;
+            }
+            List<?> doors = (List<?>) fOpenDoors.get(handler);
+            for (Object door : doors) {
+                if (door == null) {
+                    continue;
+                }
+                Object bb = mEntityGetBb.invoke(door);
+                if (bb == null) {
+                    continue;
+                }
+                Class<?> c = bb.getClass();
+                double minX = c.getField("field_72340_a").getDouble(bb);
+                double minY = c.getField("field_72338_b").getDouble(bb);
+                double minZ = c.getField("field_72339_c").getDouble(bb);
+                double maxX = c.getField("field_72336_d").getDouble(bb);
+                double maxY = c.getField("field_72337_e").getDouble(bb);
+                double maxZ = c.getField("field_72334_f").getDouble(bb);
+                if (maxX >= x - 0.5 && minX <= x + 1.5
+                    && maxY >= y - 0.5 && minY <= y + 1.5
+                    && maxZ >= z - 0.5 && minZ <= z + 1.5) {
+                    String reason = checkAnimReady(door);
+                    if (reason != null || requirePresent) {
+                        return reason;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return requirePresent ? ("lt:te-missing@" + x + "," + y + "," + z) : null;
     }
 
     static Bounds parsePreviews(String snbt) throws Exception {
@@ -341,7 +580,11 @@ final class LittleTilesCompat {
                     Object bp = posCtor.newInstance(Integer.valueOf(c[0]), Integer.valueOf(c[1]), Integer.valueOf(c[2]));
                     Object te = mGetTe.invoke(clientWorld, bp);
                     if (te == null || !ltTeCls.isInstance(te)) {
-                        return "lt:te-missing@" + c[0] + "," + c[1] + "," + c[2];
+                        String animReason = clientAnimationUnreadyAt(c[0], c[1], c[2], true);
+                        if (animReason == null) {
+                            continue;
+                        }
+                        return animReason;
                     }
                     if (Boolean.TRUE.equals(mTeIsEmpty.invoke(te))) {
                         return "lt:te-empty@" + c[0] + "," + c[1] + "," + c[2];
@@ -357,6 +600,10 @@ final class LittleTilesCompat {
                         if (fRmBuilding.getBoolean(rm)) {
                             return "lt:rm-building@" + c[0] + "," + c[1] + "," + c[2];
                         }
+                    }
+                    String animReason = clientAnimationUnreadyAt(c[0], c[1], c[2], false);
+                    if (animReason != null) {
+                        return animReason;
                     }
                 }
             }

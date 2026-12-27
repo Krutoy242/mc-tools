@@ -264,10 +264,14 @@ export function boxToUV(grid: number, box: [number, number, number, number, numb
   }
 
   switch (face) {
-    case 'up':
-    case 'down': {
+    case 'up': {
       const [u0, u1] = uSpan(x0, x1)
       const [v0, v1] = uSpan(z0, z1)
+      return { u0, v0, u1, v1 }
+    }
+    case 'down': {
+      const [u0, u1] = uSpan(x0, x1)
+      const [v0, v1] = vFlip(z0, z1)
       return { u0, v0, u1, v1 }
     }
     case 'north': {
