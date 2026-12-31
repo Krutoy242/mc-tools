@@ -71,6 +71,10 @@ final class Mc {
         return livingClass;
     }
 
+    static Thread clientThreadSafe() {
+        return clientThread;
+    }
+
     static void drainModalQueue() {
         clientThread = Thread.currentThread();
         Runnable r;
@@ -151,7 +155,7 @@ final class Mc {
         } catch (Throwable ignored) {
         }
         if (isGamePausedSafe()) {
-            throw new IllegalStateException("game is paused (GuiIngameMenu) — unpause with nopause or close the pause menu first");
+            throw new IllegalStateException("game is paused (" + screenNameSafe() + ") — unpause with nopause or close the blocking screen first");
         }
         FutureTask<T> task = new FutureTask<T>(job);
         postServer(server, task);

@@ -1010,10 +1010,6 @@ final class Actions {
 
     @SuppressWarnings("unchecked")
     private static boolean serverHasCommand(final Object server, final String verb) throws Exception {
-        if (Mc.isGamePausedSafe()) {
-            throw new IllegalStateException(
-                "game is paused (GuiIngameMenu) — unpause with nopause or close the pause menu first");
-        }
         return Boolean.TRUE.equals(Mc.syncServer(server, new Callable<Boolean>() {
             @Override
             public Boolean call() throws Exception {
@@ -1291,6 +1287,24 @@ final class Actions {
         o.addProperty("serverRunning", serverRunning);
         o.addProperty("playerReady", playerReady);
         o.addProperty("worldSettleMs", Telemetry.worldSettleMs());
+        long tickAgeMs = Telemetry.lastTickAgeMs();
+        if (tickAgeMs >= 0L) {
+            o.addProperty("lastTickAgeMs", tickAgeMs);
+        }
+        long renderAgeMs = Telemetry.lastRenderAgeMs();
+        if (renderAgeMs >= 0L) {
+            o.addProperty("lastRenderAgeMs", renderAgeMs);
+        }
+        o.addProperty("screenAgeMs", Telemetry.screenAgeMs());
+        String[] ctSnap = Telemetry.clientThreadSnapshot();
+        if (ctSnap != null) {
+            o.addProperty("clientThreadState", ctSnap[0]);
+            o.addProperty("clientThreadStack", ctSnap[1]);
+            String stState = Telemetry.serverThreadStateSafe();
+            if (stState != null) {
+                o.addProperty("serverThreadState", stState);
+            }
+        }
         o.addProperty("lookLocked", LookHold.isBlockLocked());
         o.addProperty("screen", screen);
         JsonArray btnArr = new JsonArray();

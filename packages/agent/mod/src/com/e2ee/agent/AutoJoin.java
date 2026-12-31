@@ -176,6 +176,7 @@ final class AutoJoin {
             LaunchSpec failed = activeSpec;
             clearPending();
             state = ST_FAILED;
+            consumeWorldFiles();
             AgentMod.LOG.warn("E2EE-AGENT auto-join skipped: fatal screen " + screen);
             logTransition("failed", failed != null ? failed.world : null, "fatal screen: " + screen);
             return;
@@ -193,6 +194,9 @@ final class AutoJoin {
         }
         Result r = requestJoin(spec);
         if (!r.ok) {
+            if (state == ST_FAILED) {
+                consumeWorldFiles();
+            }
             AgentMod.LOG.warn("E2EE-AGENT menu join deferred (" + r.err + ")");
         }
     }
@@ -203,6 +207,7 @@ final class AutoJoin {
             String failedWorld = targetWorld;
             state = ST_FAILED;
             targetWorld = null;
+            consumeWorldFiles();
             AgentMod.LOG.warn("E2EE-AGENT join aborted at fatal screen: " + fatal);
             logTransition("failed", failedWorld, "fatal screen: " + fatal);
             return;
@@ -212,6 +217,7 @@ final class AutoJoin {
                 String failedWorld = targetWorld;
                 state = ST_FAILED;
                 targetWorld = null;
+                consumeWorldFiles();
                 AgentMod.LOG.warn("E2EE-AGENT join aborted/stopped before world loaded: " + failedWorld);
                 logTransition("failed", failedWorld, "aborted");
             }
@@ -508,6 +514,7 @@ final class AutoJoin {
             if (target == null) {
                 state = ST_FAILED;
                 targetWorld = null;
+                consumeWorldFiles();
                 logTransition("failed", folderName, "no launch method");
                 return;
             }
@@ -529,6 +536,7 @@ final class AutoJoin {
                 if (saveDir.exists()) {
                     state = ST_FAILED;
                     targetWorld = null;
+                    consumeWorldFiles();
                     logTransition("failed", folderName, "could not delete existing save dir");
                     return;
                 }
@@ -536,6 +544,7 @@ final class AutoJoin {
             } else if (!worldExists(mc, folderName) && isTestWorldName(folderName)) {
                 settings = buildFlatWorldSettings(spec);
             }
+            consumeWorldFiles();
             try {
                 target.invoke(mc, folderName, folderName, settings);
             } catch (Exception e) {

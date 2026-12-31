@@ -42,6 +42,7 @@ final class Telemetry {
     static volatile long lastTickNanos = 0L;
     static volatile long lastRenderNanos = 0L;
     static volatile long worldReadySinceNanos = 0L;
+    static volatile long lastScreenSinceNanos = System.nanoTime();
     static volatile String lastScreen = "none";
     static volatile List<String> lastButtons = new ArrayList<String>();
     static volatile boolean lastVisible = true;
@@ -61,6 +62,7 @@ final class Telemetry {
         new AtomicReference<CompletableFuture<BufferedImage>>(null);
 
     private static volatile boolean tickStalled = false;
+    private static volatile boolean clientStallLogged = false;
     private static volatile boolean watchdogStarted = false;
     private static volatile long lastPerfLogNanos = 0L;
     private static volatile long cachedCtLogOffset = -1L;
@@ -110,6 +112,28 @@ final class Telemetry {
                 boolean inWorld = Mc.isInWorldSafe();
                 boolean paused = Mc.isGamePausedSafe();
                 long last = lastTickNanos;
+                long tickAgeMs = lastTickAgeMs();
+                long renderAgeMs = lastRenderAgeMs();
+                boolean clientFrozenNow = isFmlLoaded() && tickAgeMs >= 30_000L && renderAgeMs >= 30_000L;
+                if (clientFrozenNow && !clientStallLogged) {
+                    clientStallLogged = true;
+                    if (AgentMod.isAutomationActive()) {
+                        JsonObject o = new JsonObject();
+                        o.addProperty("screen", cur);
+                        o.addProperty("lastTickAgeMs", tickAgeMs);
+                        o.addProperty("lastRenderAgeMs", renderAgeMs);
+                        o.addProperty("screenAgeMs", screenAgeMs());
+                        String[] ct = clientThreadSnapshot();
+                        if (ct != null) {
+                            o.addProperty("clientThreadState", ct[0]);
+                            o.addProperty("clientThreadStack", ct[1]);
+                        }
+                        addPerf(o);
+                        AgentLog.log("client_thread_stall", o);
+                    }
+                } else if (!clientFrozenNow && clientStallLogged) {
+                    clientStallLogged = false;
+                }
                 boolean stalledNow = inWorld && !paused && last > 0 && (System.nanoTime() - last) > TICK_STALL_NANOS;
                 if (stalledNow && !tickStalled) {
                     tickStalled = true;
@@ -234,6 +258,77 @@ final class Telemetry {
             return 0L;
         }
         return Math.max(0L, (System.nanoTime() - since) / 1_000_000L);
+    }
+
+    static long lastTickAgeMs() {
+        long last = lastTickNanos;
+        if (last <= 0L) {
+            return -1L;
+        }
+        return Math.max(0L, (System.nanoTime() - last) / 1_000_000L);
+    }
+
+    static long lastRenderAgeMs() {
+        long last = lastRenderNanos;
+        if (last <= 0L) {
+            return -1L;
+        }
+        return Math.max(0L, (System.nanoTime() - last) / 1_000_000L);
+    }
+
+    static long screenAgeMs() {
+        return Math.max(0L, (System.nanoTime() - lastScreenSinceNanos) / 1_000_000L);
+    }
+
+    /**
+     * Best-effort state and top 20 frames of the Client thread when both tick and
+     * render have been silent for >= 15s post-FML. Returns null during normal play.
+     */
+    static String[] clientThreadSnapshot() {
+        long tickAge = lastTickAgeMs();
+        long renderAge = lastRenderAgeMs();
+        if (!isFmlLoaded() || tickAge < 15_000L || renderAge < 15_000L) {
+            return null;
+        }
+        try {
+            Thread t = Mc.clientThreadSafe();
+            if (t == null) {
+                return null;
+            }
+            String state = t.getState().name();
+            StackTraceElement[] frames = t.getStackTrace();
+            StringBuilder sb = new StringBuilder();
+            sb.append('"').append(t.getName()).append("\" state=").append(state);
+            int limit = Math.min(20, frames.length);
+            for (int i = 0; i < limit; i++) {
+                sb.append("\n\tat ").append(frames[i]);
+            }
+            return new String[] {state, sb.toString()};
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static String serverThreadStateSafe() {
+        try {
+            ThreadGroup g = Thread.currentThread().getThreadGroup();
+            while (g != null && g.getParent() != null) {
+                g = g.getParent();
+            }
+            if (g == null) {
+                return null;
+            }
+            Thread[] threads = new Thread[Math.max(16, g.activeCount() * 2)];
+            int n = g.enumerate(threads, true);
+            for (int i = 0; i < n; i++) {
+                Thread t = threads[i];
+                if (t != null && "Server thread".equals(t.getName()) && t.isAlive()) {
+                    return t.getState().name();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     static boolean isFatalScreen(String screen) {
@@ -380,6 +475,7 @@ final class Telemetry {
             return;
         }
         lastScreen = to;
+        lastScreenSinceNanos = System.nanoTime();
         lastButtons = buttons != null ? buttons : new ArrayList<String>();
         lastShotAtMs = 0L;
         if (!"GuiConfirmation".equals(to) && !"GuiNotification".equals(to)) {
