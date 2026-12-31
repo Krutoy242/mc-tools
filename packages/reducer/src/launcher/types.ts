@@ -72,33 +72,39 @@ export interface ClientCtInfo {
 }
 
 export interface ClientTelemetry {
-  ok            : boolean
-  version?      : string
-  bootId?       : string
-  uptimeMs?     : number
-  inWorld       : boolean
-  playerReady?  : boolean
-  worldSettleMs?: number
-  serverRunning?: boolean
-  fmlLoaded     : boolean
-  screen        : string
-  buttons?      : string[]
-  gameplay      : string
-  ticking       : boolean
-  paused        : boolean
-  minimized     : boolean
-  focused       : boolean
-  mouseGrabbed  : boolean
-  mouseMode     : string
-  autoJoin?     : string
-  autoJoinWorld?: string
-  notice?       : string | null
-  screenshot?   : string | null
-  syncStalled?  : boolean
-  pos?          : { x: number, y: number, z: number, yaw: number, pitch: number, health: number } | null
-  world?        : ClientWorldInfo | null
-  player?       : ClientPlayerInfo | null
-  crafttweaker? : ClientCtInfo | null
+  ok                : boolean
+  version?          : string
+  bootId?           : string
+  uptimeMs?         : number
+  inWorld           : boolean
+  playerReady?      : boolean
+  worldSettleMs?    : number
+  serverRunning?    : boolean
+  fmlLoaded         : boolean
+  screen            : string
+  buttons?          : string[]
+  gameplay          : string
+  ticking           : boolean
+  paused            : boolean
+  minimized         : boolean
+  focused           : boolean
+  mouseGrabbed      : boolean
+  mouseMode         : string
+  autoJoin?         : string
+  autoJoinWorld?    : string
+  notice?           : string | null
+  screenshot?       : string | null
+  syncStalled?      : boolean
+  pos?              : { x: number, y: number, z: number, yaw: number, pitch: number, health: number } | null
+  world?            : ClientWorldInfo | null
+  player?           : ClientPlayerInfo | null
+  crafttweaker?     : ClientCtInfo | null
+  lastTickAgeMs?    : number
+  lastRenderAgeMs?  : number
+  screenAgeMs?      : number
+  clientThreadState?: string | null
+  clientThreadStack?: string | null
+  serverThreadState?: string | null
 }
 /** Outcome of a monitored launch. */
 export type MonitorOutcome

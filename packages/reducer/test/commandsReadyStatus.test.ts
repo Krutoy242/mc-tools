@@ -189,4 +189,51 @@ describe('runReady & runStatus diagnostics integration', () => {
       vi.doUnmock('../src/launcher/index.js')
     }
   })
+
+  it('runReady --wait logs progress updates via onPoll instead of hanging silently', async () => {
+    const dir = mkPack()
+    const logs: string[] = []
+    vi.doMock('../src/launcher/index.js', async () => {
+      const actual = await vi.importActual<typeof import('../src/launcher/index.js')>('../src/launcher/index.js')
+      return {
+        ...actual,
+        resolveLauncher: () => ({ name: 'fake', getPid: async () => 1, launch: async () => {}, kill: async () => {} }),
+        waitUntilReady : async (_mcDir: string, _signals: Parameters<typeof actual.waitUntilReady>[1], _launcher: Parameters<typeof actual.waitUntilReady>[2], opts: Parameters<typeof actual.waitUntilReady>[3]) => {
+          opts.onPoll?.({ ready: false, running: true, reason: 'still loading' }, 0)
+          opts.onPoll?.({ ready: false, running: true, reason: 'still loading' }, 2000)
+          opts.onPoll?.({ ready: false, running: true, reason: 'loading world (GuiScreenWorking)' }, 4000)
+          opts.onPoll?.({ ready: false, running: true, reason: 'loading world (GuiScreenWorking)' }, 15_000)
+          return { outcome: 'timeout' as const, ready: false, running: true, reason: 'loading world (GuiScreenWorking)', diagnostics: 'stack trace line' }
+        },
+      }
+    })
+    vi.resetModules()
+    const consolaMod = (await import('consola')).default
+    const startSpy = vi.spyOn(consolaMod, 'start').mockImplementation((...a) => {
+      logs.push(a.join(' '))
+    })
+    const logSpy = vi.spyOn(consolaMod, 'log').mockImplementation((...a) => {
+      logs.push(a.join(' '))
+    })
+    const errChunks: string[] = []
+    const errSpy = vi.spyOn(process.stderr, 'write').mockImplementation((c) => {
+      errChunks.push(String(c))
+      return true
+    })
+    try {
+      const { runReady } = await import('../src/core/commands.js')
+      const code = await runReady({ mcPath: dir, wait: true, timeout: 20_000 })
+      expect(code).toBe(1)
+      expect(logs.some(l => l.includes('waiting for Minecraft'))).toBe(true)
+      expect(logs.filter(l => l.includes('still loading')).length).toBe(1)
+      expect(logs.filter(l => l.includes('GuiScreenWorking')).length).toBe(2)
+      expect(errChunks.join('')).toContain('stack trace line')
+    }
+    finally {
+      startSpy.mockRestore()
+      logSpy.mockRestore()
+      errSpy.mockRestore()
+      vi.doUnmock('../src/launcher/index.js')
+    }
+  })
 })

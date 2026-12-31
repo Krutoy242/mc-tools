@@ -162,6 +162,12 @@ function formatTelemetryLines(t?: ClientTelemetry): string[] {
     const ct = t.crafttweaker
     lines.push(`CT/ZU   crafttweaker=${ct.crafttweakerLoaded} · zenutils=${ct.zenutilsLoaded} · logErrors=${ct.logErrors ?? '?'} · logWarnings=${ct.logWarnings ?? '?'}`)
   }
+  if (t.clientThreadStack) {
+    const tick = t.lastTickAgeMs != null ? ` · tickAge=${fmtSec(t.lastTickAgeMs)}` : ''
+    const render = t.lastRenderAgeMs != null ? ` · renderAge=${fmtSec(t.lastRenderAgeMs)}` : ''
+    lines.push(`THREAD  state=${t.clientThreadState ?? '?'}${tick}${render}`)
+    for (const frame of t.clientThreadStack.split('\n')) lines.push(`THREAD  ${frame}`)
+  }
   if (t.notice) lines.push(`NOTICE  ${t.notice}`)
   return lines
 }
@@ -723,6 +729,10 @@ export async function runReady(input: ReadyInput): Promise<number> {
     return v.ready ? 0 : 1
   }
 
+  const game = target.isServer ? 'the server' : 'Minecraft'
+  consola.start(`waiting for ${game} to be ready${input.menu ? ' (menu)' : ''} …`)
+  let lastReason = ''
+  let lastLogAt = -Infinity
   const v = await waitUntilReady(target.gameDir, signals, launcher, {
     timeoutMs: input.timeout,
     // Anchor to AgentLease.launchedAt when present so detached boots keep their full crash window.
@@ -730,6 +740,13 @@ export async function runReady(input: ReadyInput): Promise<number> {
     isServer : target.isServer,
     shot     : false,
     menuOnly : input.menu,
+    onPoll   : (verdict, elapsed) => {
+      const changed = verdict.reason !== lastReason
+      if (!changed && elapsed - lastLogAt < 10_000) return
+      lastReason = verdict.reason
+      lastLogAt = elapsed
+      consola.log(`  waiting ${fmtSec(elapsed)} · ${trimLine(verdict.reason, 140)}`)
+    },
   })
   appendAutomationLog(target.gameDir, 'ready', { isServer: target.isServer, wait: true, menu: Boolean(input.menu), outcome: v.outcome, ready: v.ready, reason: v.reason })
   if (v.outcome === 'ready') {
@@ -755,6 +772,8 @@ export async function runReady(input: ReadyInput): Promise<number> {
     return 1
   }
   consola.warn(`not ready ✗ ${v.reason} (gave up after ${fmtSec(input.timeout)})`)
+  const timeoutDiag = v.diagnostics ?? v.telemetry?.clientThreadStack
+  if (timeoutDiag) process.stderr.write(`${timeoutDiag}\n`)
   return 1
 }
 

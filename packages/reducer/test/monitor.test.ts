@@ -1026,4 +1026,353 @@ describe('stall reporting (a frozen boot must not read as progress)', () => {
       clearAgentLease(dir2)
     }
   }, 15_000)
+
+  it('probeReadyNow and waitUntilReady fast-fail on GuiScreenWorking after disconnect/stop even while agent socket answers', async () => {
+    const { createServer } = await import('node:net')
+    const payload = {
+      ok          : true,
+      inWorld     : false,
+      fmlLoaded   : true,
+      screen      : 'GuiScreenWorking',
+      autoJoin    : 'joining',
+      gameplay    : 'loading',
+      ticking     : false,
+      paused      : false,
+      minimized   : false,
+      focused     : true,
+      mouseGrabbed: false,
+      mouseMode   : 'free',
+    }
+    const srv = createServer((sock) => {
+      sock.once('data', () => sock.end(`${JSON.stringify(payload)}\n`))
+    })
+    await new Promise<void>(r => srv.listen(0, '127.0.0.1', r))
+    const port = (srv.address() as { port: number }).port
+    try {
+      const dir = mkMc({
+        'logs/debug.log': [
+          '[16:24:38] [Client thread/INFO] [e2eeagent]: E2EE-AGENT auto-joining TEST_E2EE_FLAT (recreate=true)',
+          '[16:25:09] [Server thread/INFO] [MinecraftServer]: Player joined the game',
+          '[16:26:40] [Server thread/INFO] [NetHandlerPlayServer]: Player lost connection: Timed out',
+          '[16:26:40] [Server thread/INFO] [NetHandlerPlayServer]: Stopping singleplayer server as player logged out',
+        ].join('\n'),
+      })
+      const old = new Date(Date.now() - 12_000)
+      utimesSync(join(dir, 'logs/debug.log'), old, old)
+
+      const v = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(v.ready).toBe(false)
+      expect(v.stalled).toBe(true)
+      expect(v.reason).toContain('aborted/disconnected')
+
+      const w = await waitUntilReady(dir, { pattern: /joined the game/i, port }, fakeLauncher(1), { timeoutMs: 10_000, pollMs: 10 })
+      expect(w.outcome).toBe('stalled')
+      expect(w.reason).toContain('GuiScreenWorking')
+    }
+    finally {
+      srv.close()
+    }
+  })
+
+  it('probeReadyNow, waitUntilReady, and restartAndMonitor fast-fail on frozen Client thread telemetry and surface stack', async () => {
+    const { createServer } = await import('node:net')
+    const stack = '"Client thread" state=WAITING\n\tat mezz.jei.startup.JeiStarter.await(JeiStarter.java:172)'
+    let payload: Record<string, unknown> = {
+      ok               : true,
+      inWorld          : false,
+      fmlLoaded        : true,
+      screen           : 'GuiScreenWorking',
+      autoJoin         : 'joining',
+      gameplay         : 'loading',
+      ticking          : false,
+      paused           : false,
+      minimized        : false,
+      focused          : true,
+      mouseGrabbed     : false,
+      mouseMode        : 'free',
+      lastTickAgeMs    : 120_000,
+      lastRenderAgeMs  : 120_000,
+      clientThreadState: 'WAITING',
+      clientThreadStack: stack,
+    }
+    const srv = createServer((sock) => {
+      sock.once('data', () => sock.end(`${JSON.stringify(payload)}\n`))
+    })
+    await new Promise<void>(r => srv.listen(0, '127.0.0.1', r))
+    const port = (srv.address() as { port: number }).port
+    const realNow = Date.now
+    try {
+      const dir = mkMc({ 'logs/debug.log': '[16:25:00] [Client thread/INFO]: loading\n' })
+      const old = new Date(Date.now() - 60_000)
+      utimesSync(join(dir, 'logs/debug.log'), old, old)
+
+      // No activityProbe provided -> probeReadyNow falls back to telemetry alone.
+      const v = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(v.stalled).toBe(true)
+      expect(v.reason).toContain('client thread frozen')
+      expect(v.diagnostics).toContain('JeiStarter.await')
+
+      // High CPU (lowCpu: false) keeps waiting (e.g. background HEI loading).
+      const vBusy = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1), {
+        activityProbe: async () => ({ kind: 'active', reason: 'active (+10s CPU)', lowCpu: false }),
+      })
+      expect(vBusy.stalled).toBeUndefined()
+
+      // Server thread RUNNABLE (e.g. launchIntegratedServer worldgen) keeps waiting.
+      payload = { ...payload, serverThreadState: 'RUNNABLE' }
+      const vSrvRun = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1), {
+        activityProbe: async () => ({ kind: 'active', reason: 'quiet', lowCpu: true }),
+      })
+      expect(vSrvRun.stalled).toBeUndefined()
+
+      // True freeze confirmed by lowCpu: true stalls cleanly in waitUntilReady and restartAndMonitor.
+      payload = { ...payload, serverThreadState: 'TIMED_WAITING' }
+      const w = await waitUntilReady(dir, { pattern: /joined the game/i, port }, fakeLauncher(1), {
+        timeoutMs    : 10_000,
+        pollMs       : 10,
+        activityProbe: async () => ({ kind: 'active', reason: 'quiet', lowCpu: true }),
+      })
+      expect(w.outcome).toBe('stalled')
+      expect(w.diagnostics).toContain('JeiStarter.await')
+
+      let clock = realNow()
+      Date.now = () => {
+        clock += 50_000
+        return clock
+      }
+      const rm = await restartAndMonitor(dir, fakeLauncher(1), {
+        readyPort    : port,
+        maxMs        : 600_000,
+        activityProbe: async () => ({ kind: 'active', reason: 'quiet', lowCpu: true }),
+      })
+      expect(rm.outcome).toBe('stalled')
+      expect(rm.lastLine).toContain('client thread frozen')
+      expect(rm.crashSummary).toContain('JeiStarter.await')
+    }
+    finally {
+      Date.now = realNow
+      srv.close()
+    }
+  }, 15_000)
+
+  it('probeReadyNow ignores auto-confirmed missing IDs on GuiScreenWorking but catches unconfirmed ones after STALL_MS', async () => {
+    const { createServer } = await import('node:net')
+    const payload = {
+      ok          : true,
+      inWorld     : false,
+      fmlLoaded   : true,
+      screen      : 'GuiScreenWorking',
+      autoJoin    : 'joining',
+      gameplay    : 'loading',
+      ticking     : false,
+      paused      : false,
+      minimized   : false,
+      focused     : true,
+      mouseGrabbed: false,
+      mouseMode   : 'free',
+    }
+    const srv = createServer((sock) => {
+      sock.once('data', () => sock.end(`${JSON.stringify(payload)}\n`))
+    })
+    await new Promise<void>(r => srv.listen(0, '127.0.0.1', r))
+    const port = (srv.address() as { port: number }).port
+    try {
+      const dirAuto = mkMc({
+        'logs/debug.log': [
+          '[16:24:38] [Client thread/INFO] [e2eeagent]: E2EE-AGENT auto-joining TEST_E2EE_FLAT (recreate=false)',
+          '[16:24:45] [Server thread/INFO] [FML]: Registry Block: Found a missing id from the world foo:bar',
+          '[16:24:46] [Client thread/INFO] [e2eeagent]: E2EE-AGENT Auto-confirmed GuiConfirmation for test world \'TEST_E2EE_FLAT\': missing foo:bar',
+        ].join('\n'),
+      })
+      const old60 = new Date(Date.now() - 60_000)
+      utimesSync(join(dirAuto, 'logs/debug.log'), old60, old60)
+      const vAuto = await probeReadyNow(dirAuto, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(vAuto.stalled).toBeUndefined()
+
+      const dirUnconf = mkMc({
+        'logs/debug.log': [
+          '[16:24:38] [Client thread/INFO] [e2eeagent]: E2EE-AGENT auto-joining TEST_E2EE_FLAT (recreate=false)',
+          '[16:24:45] [Server thread/INFO] [FML]: Registry Block: Found a missing id from the world foo:bar',
+        ].join('\n'),
+      })
+      const old12 = new Date(Date.now() - 12_000)
+      utimesSync(join(dirUnconf, 'logs/debug.log'), old12, old12)
+      const vEarly = await probeReadyNow(dirUnconf, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(vEarly.stalled).toBeUndefined()
+
+      utimesSync(join(dirUnconf, 'logs/debug.log'), old60, old60)
+      const vStalled = await probeReadyNow(dirUnconf, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(vStalled.stalled).toBe(true)
+      expect(vStalled.reason).toContain('foo:bar')
+
+      // Non-agent fallback also respects auto-confirmed missing IDs.
+      const vAutoNoAgent = await probeReadyNow(dirAuto, { pattern: /joined the game/i }, fakeLauncher(1))
+      expect(vAutoNoAgent.stalled).toBeUndefined()
+    }
+    finally {
+      srv.close()
+    }
+  })
+
+  it('restartAndMonitor does not declare ready when disconnect follows readyPattern in the same log batch', async () => {
+    const dir = mkMc({ 'logs/debug.log': '' })
+    const res = await restartAndMonitor(dir, {
+      name  : 'fake',
+      getPid: async () => 1,
+      launch: async () => {
+        writeFileSync(join(dir, 'logs/debug.log'), `${[
+          '[16:24:38] [Client thread/INFO] [e2eeagent]: E2EE-AGENT auto-joining TEST_E2EE_FLAT (recreate=true)',
+          '[16:25:09] [Server thread/INFO] [MinecraftServer]: Player joined the game',
+          '[16:25:10] [Server thread/INFO] [NetHandlerPlayServer]: Player lost connection: Timed out',
+        ].join('\n')}\n`, 'utf-8')
+      },
+      kill: async () => {},
+    }, { readyPattern: /joined the game/i, quietMs: 200, maxMs: 3_000 })
+    expect(res.outcome).toBe('timeout')
+  }, 15_000)
+
+  it('probeReadyNow still catches FATAL_BOOT_LOG_RE when agent answers pre-FML and fast-fails main menu without --menu', async () => {
+    const { createServer } = await import('node:net')
+    let payload: Record<string, unknown> = {
+      ok          : true,
+      inWorld     : false,
+      fmlLoaded   : false,
+      screen      : 'none',
+      gameplay    : 'loading',
+      ticking     : false,
+      paused      : false,
+      minimized   : false,
+      focused     : true,
+      mouseGrabbed: false,
+      mouseMode   : 'free',
+    }
+    const srv = createServer((sock) => {
+      sock.once('data', () => sock.end(`${JSON.stringify(payload)}\n`))
+    })
+    await new Promise<void>(r => srv.listen(0, '127.0.0.1', r))
+    const port = (srv.address() as { port: number }).port
+    try {
+      const dirFatal = mkMc({
+        'logs/debug.log': '[00:00:02] [Client thread/ERROR] [FML]: There was a severe problem during mod loading\nMissingModsException: need foo\n',
+      })
+      const vFatal = await probeReadyNow(dirFatal, { port }, fakeLauncher(1))
+      expect(vFatal.stalled).toBe(true)
+      expect(vFatal.reason).toContain('fatal mod-loading error')
+
+      payload = { ...payload, fmlLoaded: true, screen: 'GuiCustom', autoJoin: 'idle', gameplay: 'menu' }
+      const dirMenu = mkMc({ 'logs/debug.log': '[FML]: Forge Mod Loader has successfully loaded 4 mods\n' })
+      const old20 = new Date(Date.now() - 20_000)
+      utimesSync(join(dirMenu, 'logs/debug.log'), old20, old20)
+      const wMenu = await waitUntilReady(dirMenu, { pattern: /joined the game/i, port }, fakeLauncher(1), { timeoutMs: 10_000, pollMs: 10 })
+      expect(wMenu.outcome).toBe('stalled')
+      expect(wMenu.reason).toContain('--menu')
+
+      // Manual world join (autoJoin: 'idle') on GuiScreenWorking must NOT be falsely stalled as main menu.
+      payload = { ...payload, fmlLoaded: true, screen: 'GuiScreenWorking', autoJoin: 'idle', gameplay: 'loading' }
+      const vManualLoad = await probeReadyNow(dirMenu, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(vManualLoad.ready).toBe(false)
+      expect(vManualLoad.stalled).toBeUndefined()
+    }
+    finally {
+      srv.close()
+    }
+  })
+
+  it('restartAndMonitor fast-fails on post-join disconnect while stuck on GuiScreenWorking and resets on rejoin', async () => {
+    const { createServer } = await import('node:net')
+    const payload = {
+      ok          : true,
+      inWorld     : false,
+      fmlLoaded   : true,
+      screen      : 'GuiScreenWorking',
+      autoJoin    : 'joining',
+      gameplay    : 'loading',
+      ticking     : false,
+      paused      : false,
+      minimized   : false,
+      focused     : true,
+      mouseGrabbed: false,
+      mouseMode   : 'free',
+    }
+    const srv = createServer((sock) => {
+      sock.once('data', () => sock.end(`${JSON.stringify(payload)}\n`))
+    })
+    await new Promise<void>(r => srv.listen(0, '127.0.0.1', r))
+    const port = (srv.address() as { port: number }).port
+    try {
+      const dir = mkMc({ 'logs/debug.log': '' })
+      const res = await restartAndMonitor(dir, {
+        name  : 'fake',
+        getPid: async () => 1,
+        launch: async () => {
+          writeFileSync(join(dir, 'logs/debug.log'), `${[
+            '[16:24:38] [Client thread/INFO] [e2eeagent]: E2EE-AGENT auto-joining TEST_E2EE_FLAT (recreate=true)',
+            '[16:26:40] [Server thread/INFO] [NetHandlerPlayServer]: Player lost connection: Timed out',
+            '[16:26:40] [Server thread/INFO] [NetHandlerPlayServer]: Stopping singleplayer server as player logged out',
+          ].join('\n')}\n`, 'utf-8')
+        },
+        kill: async () => {},
+      }, { readyPort: port, quietMs: 200, maxMs: 15_000 })
+      expect(res.outcome).toBe('stalled')
+      expect(res.lastLine).toContain('aborted/disconnected')
+      expect(res.lastLine).toContain('GuiScreenWorking')
+
+      // A newer JOIN_START_RE in the same log stream clears joinDisconnectedAt.
+      const dirRetry = mkMc({ 'logs/debug.log': '' })
+      const resRetry = await restartAndMonitor(dirRetry, {
+        name  : 'fake',
+        getPid: async () => 1,
+        launch: async () => {
+          writeFileSync(join(dirRetry, 'logs/debug.log'), `${[
+            '[16:26:40] [Server thread/INFO] [NetHandlerPlayServer]: Player lost connection: Timed out',
+            '[16:27:00] [Client thread/INFO] [e2eeagent]: E2EE-AGENT auto-joining TEST_E2EE_FLAT (recreate=true)',
+          ].join('\n')}\n`, 'utf-8')
+        },
+        kill: async () => {},
+      }, { readyPort: port, quietMs: 200, maxMs: 3_500 })
+      expect(resRetry.outcome).toBe('timeout')
+    }
+    finally {
+      srv.close()
+    }
+  }, 20_000)
+
+  it('probeReadyNow ignores stale clientFrozen telemetry when debug.log predates launch', async () => {
+    const { claimAgentLease, clearAgentLease } = await import('../src/session/agentLease.js')
+    const { createServer } = await import('node:net')
+    const payload = {
+      ok             : true,
+      inWorld        : false,
+      fmlLoaded      : true,
+      screen         : 'GuiScreenWorking',
+      autoJoin       : 'joining',
+      gameplay       : 'loading',
+      ticking        : false,
+      paused         : false,
+      minimized      : false,
+      focused        : true,
+      mouseGrabbed   : false,
+      mouseMode      : 'free',
+      lastTickAgeMs  : 120_000,
+      lastRenderAgeMs: 120_000,
+    }
+    const srv = createServer((sock) => {
+      sock.once('data', () => sock.end(`${JSON.stringify(payload)}\n`))
+    })
+    await new Promise<void>(r => srv.listen(0, '127.0.0.1', r))
+    const port = (srv.address() as { port: number }).port
+    const dir = mkMc({ 'logs/debug.log': 'previous boot\n' })
+    const old = new Date(Date.now() - 120_000)
+    utimesSync(join(dir, 'logs/debug.log'), old, old)
+    claimAgentLease({ gameDir: dir, isServer: false, command: 'restart --detach', gamePid: null, launchedAt: Date.now() - 10_000 })
+    try {
+      const v = await probeReadyNow(dir, { pattern: /joined the game/i, port }, fakeLauncher(1))
+      expect(v.ready).toBe(false)
+      expect(v.stalled).toBeUndefined()
+    }
+    finally {
+      clearAgentLease(dir)
+      srv.close()
+    }
+  })
 })

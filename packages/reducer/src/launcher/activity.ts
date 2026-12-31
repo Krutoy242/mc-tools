@@ -23,7 +23,7 @@ export interface ActivitySample {
 }
 
 export type ActivityVerdict
-  = | { kind: 'active', reason: string, sample?: ActivitySample }
+  = | { kind: 'active', reason: string, sample?: ActivitySample, lowCpu?: boolean }
     | { kind: 'halted', reason: string, detail?: string }
     | { kind: 'wedged', reason: string, detail?: string, sample?: ActivitySample }
 
@@ -93,9 +93,17 @@ export function evaluateJstack(stackText: string): JstackResult {
     }
   }
 
-  if (/java\.lang\.Thread\.State:\s*(?:WAITING|TIMED_WAITING)/.test(block)) {
-    const firstAt = block.split(/\r?\n/).find(l => l.trim().startsWith('at '))?.trim()
-    return { kind: 'idle-stack', detail: firstAt ?? 'Client thread WAITING' }
+  const serverMatch = stackText.match(/(?:^|\r?\n)("Server thread"[\s\S]*?)(?=\r?\n\r?\n"|$)/)
+  if (serverMatch && /java\.lang\.Thread\.State:\s*RUNNABLE/.test(serverMatch[1])) {
+    return { kind: 'active', detail: 'Server thread RUNNABLE' }
+  }
+
+  const waitMatch = block.match(/java\.lang\.Thread\.State:\s*(BLOCKED|WAITING|TIMED_WAITING)/)
+  if (waitMatch) {
+    const atLines = block.split(/\r?\n/).map(l => l.trim()).filter(l => l.startsWith('at '))
+    const caller = atLines.find(l => !/^at (?:jdk\.internal\.|sun\.misc\.|java\.lang\.Object\.wait|java\.lang\.Thread\.sleep|java\.util\.concurrent\.(?:locks\.LockSupport|CompletableFuture|ForkJoinPool))/.test(l))
+      ?? atLines[0]
+    return { kind: 'idle-stack', detail: caller ? `${waitMatch[1]} ${caller}` : `Client thread ${waitMatch[1]}` }
   }
 
   return { kind: 'unknown' }
@@ -208,7 +216,7 @@ export async function sampleProcessActivity(pid: number, mcDir: string): Promise
 export function classifyBootActivity(
   prev: ActivitySample | null,
   curr: ActivitySample,
-  opts: { quietMs: number, wedgeMs: number, lastActiveAt: number, stack?: JstackResult | null }
+  opts: { quietMs: number, wedgeMs: number, lastActiveAt: number, stack?: JstackResult | null, stackIdleSince?: number }
 ): ActivityVerdict {
   if (opts.stack?.kind === 'halted') {
     return {
@@ -234,6 +242,24 @@ export function classifyBootActivity(
   // an OS counter was actually sampled. Without CPU and I/O readings the process
   // may be working fine behind a probe that can't see it (jstack/UAC/CIM failure).
   const countersSampled = (prev.cpu != null && curr.cpu != null) || (prev.io != null && curr.io != null)
+  const dtSec = Math.max(0.1, (curr.ts - prev.ts) / 1000)
+  const lowCpu = prev.cpu != null && curr.cpu != null && (cpuDelta / dtSec) < 0.25
+  const quietCpu = lowCpu && logDelta === 0 && tmpDelta === 0 && !titleChanged
+
+  // Background daemons (e.g. flare ~2% CPU, localhost socket polls) keep process-wide
+  // cpuDelta/ioDelta slightly > 0 even when Minecraft's Client thread is deadlocked.
+  // A Client thread stuck on the exact same BLOCKED/WAITING frame with zero log/download
+  // growth and low CPU for >= wedgeMs is a confirmed wedge regardless of daemon noise.
+  if (opts.stack?.kind === 'idle-stack' && opts.stackIdleSince != null
+    && curr.ts - opts.stackIdleSince >= opts.wedgeMs && opts.quietMs >= opts.wedgeMs
+    && quietCpu) {
+    return {
+      kind  : 'wedged',
+      reason: `wedged (Client thread stuck: ${opts.stack.detail ?? 'WAITING'})`,
+      detail: opts.stack.detail,
+      sample: curr,
+    }
+  }
 
   if (cpuDelta >= 0.05 || ioDelta > 0 || logDelta > 0 || tmpDelta > 0 || titleChanged) {
     const parts: string[] = []
@@ -241,7 +267,7 @@ export function classifyBootActivity(
     if (ioDelta > 0) parts.push(`+${Math.round(ioDelta / 1024)}KB I/O`)
     if (tmpDelta > 0) parts.push(`download +${Math.round(tmpDelta / 1024)}KB`)
     if (opts.stack?.kind === 'active' && opts.stack.detail) parts.push(opts.stack.detail)
-    return { kind: 'active', reason: `active (${parts.join(', ') || 'progressing'})`, sample: curr }
+    return { kind: 'active', reason: `active (${parts.join(', ') || 'progressing'})`, sample: curr, lowCpu: quietCpu }
   }
 
   if (countersSampled && curr.ts - opts.lastActiveAt >= opts.wedgeMs && opts.quietMs >= opts.wedgeMs) {
@@ -256,7 +282,7 @@ export function classifyBootActivity(
     }
   }
 
-  return { kind: 'active', reason: countersSampled ? 'quiet — checking process progress' : 'quiet — no CPU/IO counters to confirm a wedge', sample: curr }
+  return { kind: 'active', reason: countersSampled ? 'quiet — checking process progress' : 'quiet — no CPU/IO counters to confirm a wedge', sample: curr, lowCpu: quietCpu }
 }
 
 export type ActivityProbe = (pid: number, quietMs: number) => Promise<ActivityVerdict | null>
@@ -286,6 +312,8 @@ export function createActivityMonitor(
   let lastProbeAt = 0
   let lastStackAt = 0
   let lastStack: JstackResult | null = null
+  let stuckStackDetail: string | null = null
+  let stuckStackSince = 0
 
   return async (pid: number, quietMs: number): Promise<ActivityVerdict | null> => {
     const now = Date.now()
@@ -304,6 +332,8 @@ export function createActivityMonitor(
       lastActiveAt = 0
       lastStack = null
       lastStackAt = 0
+      stuckStackDetail = null
+      stuckStackSince = 0
     }
 
     // A fresh anchor means "silence starts being measured now": attaching to a
@@ -313,9 +343,19 @@ export function createActivityMonitor(
       lastActiveAt = now
       lastStack = null
       lastStackAt = 0
+      stuckStackDetail = null
+      stuckStackSince = 0
     }
 
     const titleChanged = prev && prev.title !== curr.title && Boolean(curr.title)
+    const fileProgress = prev && prev.pid === curr.pid && (curr.logBytes !== prev.logBytes || curr.tmpBytes !== prev.tmpBytes || Boolean(titleChanged))
+    if (fileProgress) {
+      stuckStackDetail = null
+      stuckStackSince = 0
+    }
+    const hasPrev = Boolean(prev && prev.pid === curr.pid)
+    const dtSec = hasPrev ? Math.max(0.1, (curr.ts - prev!.ts) / 1000) : 0
+    const sampleLowCpu = hasPrev && prev!.cpu != null && curr.cpu != null && (Math.max(0, curr.cpu - prev!.cpu) / dtSec) < 0.25
     const idleCandidate = prev && prev.pid === curr.pid
       && !titleChanged
       && (prev.cpu == null || curr.cpu == null || curr.cpu - prev.cpu < 0.05)
@@ -323,16 +363,29 @@ export function createActivityMonitor(
       && curr.logBytes === prev.logBytes
       && curr.tmpBytes === prev.tmpBytes
 
-    if ((idleCandidate || quietMs >= wedgeMs) && now - lastStackAt >= 15_000) {
+    if ((idleCandidate || (prev && prev.pid === curr.pid && quietMs >= 45_000) || quietMs >= wedgeMs) && now - lastStackAt >= 15_000) {
       lastStackAt = now
       lastStack = await jstackFn(pid, mcDir)
+    }
+
+    if (lastStack?.kind === 'idle-stack' && !fileProgress && sampleLowCpu) {
+      const detail = lastStack.detail ?? null
+      if (!stuckStackSince || detail !== stuckStackDetail) {
+        stuckStackDetail = detail
+        stuckStackSince = now
+      }
+    }
+    else {
+      stuckStackDetail = null
+      stuckStackSince = 0
     }
 
     const verdict = classifyBootActivity(prev, curr, {
       quietMs,
       wedgeMs,
-      lastActiveAt: lastActiveAt || now,
-      stack       : lastStack,
+      lastActiveAt  : lastActiveAt || now,
+      stack         : lastStack,
+      stackIdleSince: stuckStackSince || undefined,
     })
 
     if (verdict.kind === 'active' && prev && prev.pid === curr.pid && !idleCandidate) {

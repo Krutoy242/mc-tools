@@ -245,4 +245,138 @@ describe('boot activity and wedge detection', () => {
       vi.useRealTimers()
     }
   })
+
+  it('classifies BLOCKED thread dumps as idle-stack and wedges despite background CPU/IO noise', async () => {
+    const blocked = evaluateJstack(`
+"Client thread" #1 prio=5 os_prio=0 waiting for monitor entry
+   java.lang.Thread.State: BLOCKED (on object monitor)
+\tat net.minecraft.client.Minecraft.func_71411_J(Minecraft.java:1098)
+`)
+    expect(blocked.kind).toBe('idle-stack')
+    expect(blocked.detail).toContain('BLOCKED')
+
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_000_000)
+      let cpu = 10.0
+      let io = 5000
+      const monitor = createActivityMonitor('d:/unused', {
+        wedgeMs: 90_000,
+        jstack : async () => blocked,
+        sampler: async (pid) => {
+          cpu += 0.3
+          io += 4096
+          return {
+            ts        : Date.now(),
+            pid,
+            cpu,
+            io,
+            logBytes  : 1000,
+            tmpBytes  : 0,
+            title     : 'Minecraft 1.12.2',
+            responding: true,
+          }
+        },
+      })
+      const first = await monitor(9, 45_000)
+      expect(first?.kind).toBe('active')
+
+      vi.setSystemTime(1_005_000)
+      const anchor = await monitor(9, 50_000)
+      expect(anchor?.kind).toBe('active')
+
+      vi.setSystemTime(1_050_000)
+      const mid = await monitor(9, 95_000)
+      expect(mid?.kind).toBe('active')
+
+      vi.setSystemTime(1_095_000)
+      const wedged = await monitor(9, 140_000)
+      expect(wedged?.kind).toBe('wedged')
+      expect(wedged?.reason).toContain('BLOCKED')
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('skips JDK wait frames in evaluateJstack, treats RUNNABLE Server thread as active, and does not false-wedge high CPU', async () => {
+    const jeiWait = evaluateJstack(`
+"Client thread" #1 prio=5 os_prio=0 waiting on condition
+   java.lang.Thread.State: WAITING (parking)
+\tat jdk.internal.misc.Unsafe.park(Native Method)
+\tat java.util.concurrent.locks.LockSupport.park(LockSupport.java:223)
+\tat java.util.concurrent.CompletableFuture.get(CompletableFuture.java:2092)
+\tat mezz.jei.startup.JeiStarter.await(JeiStarter.java:172)
+`)
+    expect(jeiWait.kind).toBe('idle-stack')
+    expect(jeiWait.detail).toContain('JeiStarter.await')
+
+    const serverActive = evaluateJstack(`
+"Client thread" #1 prio=5 os_prio=0 waiting on condition
+   java.lang.Thread.State: TIMED_WAITING (sleeping)
+\tat java.lang.Thread.sleep(Native Method)
+\tat net.minecraft.client.Minecraft.launchIntegratedServer(Minecraft.java:2500)
+
+"Server thread" #25 prio=5 os_prio=0 runnable
+   java.lang.Thread.State: RUNNABLE
+\tat net.minecraft.world.gen.ChunkGeneratorOverworld.func_185932_a(ChunkGeneratorOverworld.java:196)
+`)
+    expect(serverActive.kind).toBe('active')
+    expect(serverActive.detail).toBe('Server thread RUNNABLE')
+
+    // Even with a persistent idle-stack on Client thread, >= 0.25 core/s CPU keeps it active.
+    const prev = { ts: 100_000, pid: 10, cpu: 10.0, io: 1000, logBytes: 1000, tmpBytes: 0, title: 'MC', responding: true }
+    const highCpu = classifyBootActivity(
+      prev,
+      { ts: 110_000, pid: 10, cpu: 20.0, io: 1000, logBytes: 1000, tmpBytes: 0, title: 'MC', responding: true },
+      { quietMs: 120_000, wedgeMs: 90_000, lastActiveAt: 100_000, stack: jeiWait, stackIdleSince: 10_000 }
+    )
+    expect(highCpu.kind).toBe('active')
+    expect(highCpu.lowCpu).toBe(false)
+
+    // Missing CPU/IO counters (null) must NOT be treated as lowCpu or trigger an idle-stack wedge.
+    const nullCpuPrev = { ts: 100_000, pid: 10, cpu: null, io: null, logBytes: 1000, tmpBytes: 0, title: 'MC', responding: true }
+    const nullCpu = classifyBootActivity(
+      nullCpuPrev,
+      { ts: 200_000, pid: 10, cpu: null, io: null, logBytes: 1000, tmpBytes: 0, title: 'MC', responding: true },
+      { quietMs: 120_000, wedgeMs: 90_000, lastActiveAt: 100_000, stack: jeiWait, stackIdleSince: 100_000 }
+    )
+    expect(nullCpu.kind).toBe('active')
+    expect(nullCpu.lowCpu).toBe(false)
+
+    // Missing CPU counter with growing I/O must NOT trigger an idle-stack wedge either.
+    const nullCpuIo = classifyBootActivity(
+      { ...nullCpuPrev, io: 1000 },
+      { ts: 200_000, pid: 10, cpu: null, io: 5000, logBytes: 1000, tmpBytes: 0, title: 'MC', responding: true },
+      { quietMs: 120_000, wedgeMs: 90_000, lastActiveAt: 100_000, stack: jeiWait, stackIdleSince: 100_000 }
+    )
+    expect(nullCpuIo.kind).toBe('active')
+    expect(nullCpuIo.lowCpu).toBe(false)
+
+    // 90s of high CPU followed by a brief 5s low-CPU dip resets stuckStackSince instead of wedging.
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_000_000)
+      let cpu = 10.0
+      const m = createActivityMonitor('d:/unused', {
+        wedgeMs: 90_000,
+        jstack : async () => jeiWait,
+        sampler: async pid => ({ ts: Date.now(), pid, cpu, io: 1000, logBytes: 1000, tmpBytes: 0, title: 'MC', responding: true }),
+      })
+      expect((await m(11, 45_000))?.kind).toBe('active')
+      vi.setSystemTime(1_050_000)
+      cpu += 100.0 // 2.0 core/s over 50s
+      expect((await m(11, 95_000))?.kind).toBe('active')
+      vi.setSystemTime(1_100_000)
+      cpu += 100.0 // 2.0 core/s over 50s
+      expect((await m(11, 145_000))?.kind).toBe('active')
+      vi.setSystemTime(1_105_000)
+      cpu += 0.1 // brief 5s dip (< 0.25 core/s)
+      const afterDip = await m(11, 150_000)
+      expect(afterDip?.kind).toBe('active')
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
 })

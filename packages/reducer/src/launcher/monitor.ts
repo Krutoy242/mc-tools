@@ -1,4 +1,4 @@
-import type { ActivityProbe } from './activity.js'
+import type { ActivityProbe, ActivityVerdict } from './activity.js'
 import type { ClientTelemetry, Launcher, LaunchOptions, MonitorResult } from './types.js'
 import { Buffer } from 'node:buffer'
 import fs from 'node:fs/promises'
@@ -45,8 +45,10 @@ const STALL_HINTS: { match: RegExp, hint: string }[] = [
 
 /** A `debug.log` line showing the world needs mods or registry entries this set lacks. */
 const MISSING_MODS_RE = /saved with mod .* appears to be missing|Unidentified mapping from registry|Registry (?:Block|Item): Found a missing id from the world/i
+const AUTO_CONFIRM_RE = /E2EE-AGENT Auto-confirmed GuiConfirmation/i
 
 const DISCONNECT_RE = /lost connection:|ServerStopping|Stopping server|Stopping singleplayer server|Unloading dimension 0\b|You have just opened GuiDisconnected/i
+const JOIN_START_RE = /Starting integrated minecraft server|E2EE-AGENT auto-joining/i
 const BOOT_START_RE = /Forge Mod Loader version .* loading|Preparing Cleanroom|Launching minecraft/i
 const LOADING_SCREENS = new Set(['GuiScreenWorking', 'GuiDownloadTerrain', 'GuiConnecting'])
 export const FATAL_SCREEN_RE = /(?:InitError|MemoryError|FatalError|ErrorScreen|CrashScreen|CustomModLoadingError|ModsMissing|MissingMods|WrongMinecraft|DupesFound|DuplicateMods|SortingProblem|SortingException)/i
@@ -122,6 +124,37 @@ export function hasReadyAfterDisconnect(text: string, pattern: RegExp): boolean 
     if (!line) continue
     if (pattern.test(line)) return true
     if (DISCONNECT_RE.test(line) || BOOT_START_RE.test(line)) return false
+  }
+  return false
+}
+
+/**
+ * True if a disconnect/server-stop occurred more recently than the latest boot or
+ * world-join start — proves an in-progress join aborted even if the GUI stayed on
+ * GuiScreenWorking/GuiDownloadTerrain.
+ */
+export function hasDisconnectAfterJoinStart(text: string): boolean {
+  const lines = text.split(/\r?\n/)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]
+    if (!line) continue
+    if (DISCONNECT_RE.test(line)) return true
+    if (JOIN_START_RE.test(line) || BOOT_START_RE.test(line)) return false
+  }
+  return false
+}
+
+/**
+ * True if a missing-mods/registry line occurred more recently than any
+ * `E2EE-AGENT Auto-confirmed GuiConfirmation`, join start, or boot reset.
+ */
+export function hasUnconfirmedMissingMods(text: string): boolean {
+  const lines = text.split(/\r?\n/)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]
+    if (!line) continue
+    if (AUTO_CONFIRM_RE.test(line) || JOIN_START_RE.test(line) || BOOT_START_RE.test(line)) return false
+    if (MISSING_MODS_RE.test(line)) return true
   }
   return false
 }
@@ -574,6 +607,14 @@ export async function probeReadyNow(
     ? { stalled: true, reason: 'crash report written while running', diagnostics: await deathReport(mcDir, crashAnchor) ?? undefined }
     : null
 
+  // After `restart`/`restart --detach`, ignore debug.log from the previous boot until
+  // the newly spawned JVM opens/writes it (fixes false ready right after launch).
+  // A crash before the new debug.log exists and a JVM that never writes it (wedged,
+  // or downloading in the Cleanroom relauncher slot) are still visible now, so those
+  // two probes run first instead of answering "waiting" until the timeout.
+  const freshLog = !(launchAt > 0 && dbgMtime < launchAt)
+  const wedgeMs = envInt('REDUCER_MONITOR_WEDGE_MS', 90_000)
+
   if (!opts.isServer && signals.port) {
     const st = preSt ?? await queryAgentState(signals.port, 1500, opts.shot ?? false)
     if (st) {
@@ -583,26 +624,111 @@ export async function probeReadyNow(
       if (crashDiag && !ev.ready) {
         return { ready: false, running: true, pid: pid ?? null, ...crashDiag, reason: crashDiag.reason, telemetry: st }
       }
+      if (ev.ready || ev.stalled) {
+        return {
+          ready  : ev.ready,
+          running: true,
+          pid    : pid ?? null,
+          ...ev.stalled ? { stalled: true } : {},
+          ...FATAL_SCREEN_RE.test(st.screen)
+            ? { diagnostics: await deathReport(mcDir, crashAnchor) ?? undefined }
+            : {},
+          reason   : ev.reason,
+          telemetry: st,
+        }
+      }
+
+      // Agent socket answers on its own daemon thread even when the Minecraft Client
+      // thread is deadlocked or the integrated server already disconnected/stopped.
+      // Never skip fatal-log, disconnect, client-thread freeze, or wedge checks.
+      const inLoadingScreen = LOADING_SCREENS.has(st.screen) || st.autoJoin === 'joining'
+      let probedAct: ActivityVerdict | null | undefined
+      const clientFrozenCandidate = st.fmlLoaded
+        && st.serverThreadState !== 'RUNNABLE'
+        && typeof st.lastTickAgeMs === 'number'
+        && typeof st.lastRenderAgeMs === 'number'
+        && st.lastTickAgeMs >= wedgeMs
+        && st.lastRenderAgeMs >= wedgeMs
+        && (dbgMtime === 0 ? launchAt === 0 : freshLog && quiet >= STALL_MS)
+      if (clientFrozenCandidate) {
+        let confirmed = !(opts.activityProbe && pid)
+        if (opts.activityProbe && pid) {
+          probedAct = await opts.activityProbe(pid, quiet)
+          confirmed = Boolean(probedAct && (probedAct.kind === 'wedged' || probedAct.kind === 'halted' || probedAct.lowCpu === true))
+        }
+        if (confirmed) {
+          const stateTag = st.clientThreadState ? ` (${st.clientThreadState})` : ''
+          return {
+            ready      : false,
+            running    : true,
+            pid        : pid ?? null,
+            stalled    : true,
+            reason     : `client thread frozen at ${st.screen}${stateTag} — no tick/render for ${fmtDur(Math.min(st.lastTickAgeMs!, st.lastRenderAgeMs!))}`,
+            diagnostics: st.clientThreadStack || undefined,
+            telemetry  : st,
+          }
+        }
+      }
+
+      if (freshLog) {
+        const tail = await tailText(dbgPath, 256 * 1024)
+        if (!st.fmlLoaded) {
+          const fatalLog = await detectFatalBootLog(mcDir, opts.since ?? launchAt, tail, signals.pattern)
+          if (fatalLog) {
+            return { ready: false, running: true, pid: pid ?? null, stalled: true, reason: fatalLog.reason, diagnostics: fatalLog.diagnostics, telemetry: st }
+          }
+        }
+        if (inLoadingScreen && quiet >= DEFAULT_QUIET_MS) {
+          const wide = sliceCurrentAttempt(await tailText(dbgPath, 2 * 1024 * 1024), signals.pattern)
+          if (hasDisconnectAfterJoinStart(wide)) {
+            const last = lastLineOf(tail)
+            return {
+              ready      : false,
+              running    : true,
+              pid        : pid ?? null,
+              stalled    : true,
+              reason     : `world join aborted/disconnected while stuck on ${st.screen} (log silent for ${fmtDur(quiet)})`,
+              diagnostics: [st.clientThreadStack, last ? `last debug.log line: ${last}` : ''].filter(Boolean).join('\n') || undefined,
+              telemetry  : st,
+            }
+          }
+          if (quiet >= STALL_MS && hasUnconfirmedMissingMods(wide)) {
+            const ids = extractMissingIds(wide)
+            const detail = ids.length ? `missing IDs: ${ids.slice(0, 8).join(', ')}` : 'the save needs mods this set lacks'
+            return { ready: false, running: true, pid: pid ?? null, stalled: true, reason: `stalled at the missing-registry-entries confirmation (log silent for ${fmtDur(quiet)}) — ${detail}`, telemetry: st }
+          }
+        }
+      }
+
+      if (!opts.menuOnly && st.fmlLoaded && !st.inWorld && !inLoadingScreen && st.screen !== 'none'
+        && (st.autoJoin === 'idle' || st.autoJoin === undefined) && freshLog && quiet >= Math.max(DEFAULT_QUIET_MS, 15_000)) {
+        return { ready: false, running: true, pid: pid ?? null, stalled: true, reason: ev.reason, telemetry: st }
+      }
+
+      if (opts.activityProbe && pid && (!st.fmlLoaded || inLoadingScreen || (!st.inWorld && st.screen === 'none')) && quiet >= STALL_MS) {
+        const act = probedAct !== undefined ? probedAct : await opts.activityProbe(pid, quiet)
+        if (act && (act.kind === 'wedged' || act.kind === 'halted')) {
+          return {
+            ready      : false,
+            running    : true,
+            pid        : pid ?? null,
+            stalled    : true,
+            reason     : `${act.reason} at ${st.screen} — silent for ${fmtDur(quiet)}`,
+            diagnostics: [act.detail, st.clientThreadStack].filter(Boolean).join('\n') || undefined,
+            telemetry  : st,
+          }
+        }
+      }
+
       return {
-        ready  : ev.ready,
-        running: true,
-        pid    : pid ?? null,
-        ...ev.stalled ? { stalled: true } : {},
-        ...FATAL_SCREEN_RE.test(st.screen)
-          ? { diagnostics: await deathReport(mcDir, crashAnchor) ?? undefined }
-          : {},
+        ready    : false,
+        running  : true,
+        pid      : pid ?? null,
         reason   : ev.reason,
         telemetry: st,
       }
     }
   }
-
-  // After `restart`/`restart --detach`, ignore debug.log from the previous boot until
-  // the newly spawned JVM opens/writes it (fixes false ready right after launch).
-  // A crash before the new debug.log exists and a JVM that never writes it (wedged,
-  // or downloading in the Cleanroom relauncher slot) are still visible now, so those
-  // two probes run first instead of answering "waiting" until the timeout.
-  const freshLog = !(launchAt > 0 && dbgMtime < launchAt)
 
   if (crashDiag) {
     return { ready: false, running: true, pid: pid ?? null, ...crashDiag }
@@ -646,7 +772,7 @@ export async function probeReadyNow(
   }
   if (signals.pattern && !readyInLog && quiet >= DEFAULT_QUIET_MS) {
     const wide = sliceCurrentAttempt(await tailText(dbgPath, 2 * 1024 * 1024), signals.pattern)
-    if (MISSING_MODS_RE.test(wide)) {
+    if (hasUnconfirmedMissingMods(wide)) {
       const ids = extractMissingIds(wide)
       const detail = ids.length ? `missing IDs: ${ids.slice(0, 8).join(', ')}` : 'the save needs mods this set lacks'
       return { ready: false, running: true, pid: pid ?? null, stalled: true, reason: `stalled at the missing-registry-entries confirmation (blank window, log silent for ${fmtDur(quiet)}) — ${detail}` }
@@ -1000,6 +1126,7 @@ export async function restartAndMonitor(
   const quietMs = opts.quietMs ?? envInt('REDUCER_MONITOR_QUIET_MS', DEFAULT_QUIET_MS)
   const maxMs = opts.maxMs ?? envInt('REDUCER_MONITOR_MAX_MS', DEFAULT_MAX_MS)
   const launchMs = opts.launchMs ?? DEFAULT_LAUNCH_MS
+  const wedgeMs = envInt('REDUCER_MONITOR_WEDGE_MS', 90_000)
   const readyPattern = opts.readyPattern
   const readyPort = opts.readyPort
   const log = opts.log ?? (() => {})
@@ -1040,8 +1167,10 @@ export async function restartAndMonitor(
   let fmlAt = 0 // when FML finished loading mods (0 = not yet)
   let fatalLogAt = 0 // when FATAL_BOOT_LOG_RE was seen in boot logs
   let lastActivityReason: string | undefined
+  let lastActVerdict: ActivityVerdict | null = null
   let portAt = 0 // when the ready port first accepted connections (0 = not yet)
   let worldJoinedSeen = false
+  let joinDisconnectedAt = 0
   let missingModsSeen = false // this boot's world needs mods the set lacks
   let missingLine = '' // last such line — doubles as the stall diagnosis
   let autoJoining = false
@@ -1064,13 +1193,25 @@ export async function restartAndMonitor(
       debugLog.push(...newDebug)
       lastChange = now
       lastActivityReason = undefined
+      lastActVerdict = null
       const text = newDebug.join('\n')
       // Layer 1: pack-declared ready line is authoritative (e.g. a world-join),
       // and in-world log spam never goes "quiet" so the fallbacks can't fire.
-      if (MISSING_MODS_RE.test(text)) {
-        missingModsSeen = true
-        const hits = newDebug.filter(l => MISSING_MODS_RE.test(l))
-        missingLine = hits[hits.length - 1]
+      for (const line of newDebug) {
+        if (MISSING_MODS_RE.test(line)) {
+          missingModsSeen = true
+          missingLine = line
+        }
+        else if (AUTO_CONFIRM_RE.test(line)) {
+          missingModsSeen = false
+        }
+        if (JOIN_START_RE.test(line)) {
+          joinDisconnectedAt = 0
+          missingModsSeen = false
+        }
+        else if (DISCONNECT_RE.test(line)) {
+          joinDisconnectedAt = now
+        }
       }
       // FML_LOADED is emitted before FMLServerAboutToStart/FMLServerStarting, so a
       // dedicated server can still die after it — keep watching until its own
@@ -1079,8 +1220,9 @@ export async function restartAndMonitor(
       if (!fatalLogAt && fatalStillPossible && hasFatalBootLine(text)) {
         fatalLogAt = now
       }
-      if (readyPattern && readyPattern.test(text)) {
+      if (readyPattern && hasReadyAfterDisconnect(text, readyPattern)) {
         worldJoinedSeen = true
+        joinDisconnectedAt = 0
         if (opts.isServer || !opts.menuOnly) {
           if (opts.isServer || !readyPort || !await queryAgentState(readyPort, 400, false)) {
             return { outcome: 'idle', reached: 'pattern', pid: await resolvePid() }
@@ -1128,17 +1270,30 @@ export async function restartAndMonitor(
       }
     }
 
-    if (activityProbe && !fmlAt && pid && now - lastChange >= STALL_MS) {
-      const act = await activityProbe(pid, now - lastChange)
-      if (act && (act.kind === 'wedged' || act.kind === 'halted')) {
+    let tickAct: ActivityVerdict | null | undefined
+    if (activityProbe && (!fmlAt || autoJoining || LOADING_SCREENS.has(lastSt?.screen ?? '')) && pid && now - lastChange >= STALL_MS) {
+      tickAct = await activityProbe(pid, now - lastChange)
+      if (tickAct) lastActVerdict = tickAct
+      if (tickAct && (tickAct.kind === 'wedged' || tickAct.kind === 'halted')) {
         return {
           outcome     : 'stalled',
           pid         : await resolvePid(),
-          lastLine    : act.reason,
-          crashSummary: act.detail ?? (await lastFatal(mcDir, 16) ?? undefined),
+          lastLine    : tickAct.reason,
+          crashSummary: tickAct.detail ?? (await lastFatal(mcDir, 16) ?? undefined),
         }
       }
-      if (act?.kind === 'active') lastActivityReason = act.reason
+      if (tickAct?.kind === 'active') lastActivityReason = tickAct.reason
+    }
+
+    if (!opts.isServer && joinDisconnectedAt && now - lastChange >= quietMs && (autoJoining || LOADING_SCREENS.has(lastSt?.screen ?? ''))) {
+      const screenTag = lastSt?.screen ? ` while stuck on ${lastSt.screen}` : ''
+      const last = lastLine()
+      return {
+        outcome     : 'stalled',
+        pid         : await resolvePid(),
+        lastLine    : `world join aborted/disconnected${screenTag} (log silent for ${fmtDur(now - lastChange)})`,
+        crashSummary: [lastSt?.clientThreadStack, last ? `last debug.log line: ${last}` : ''].filter(Boolean).join('\n') || undefined,
+      }
     }
 
     // Layer 2: poll e2ee-agent telemetry on a client port even before FML_LOADED (so
@@ -1162,6 +1317,31 @@ export async function restartAndMonitor(
           }
           if (ev.ready) {
             return { outcome: 'idle', reached: st.inWorld ? 'pattern' : 'menu', pid: await resolvePid() }
+          }
+          const clientFrozenCandidate = st.fmlLoaded
+            && st.serverThreadState !== 'RUNNABLE'
+            && typeof st.lastTickAgeMs === 'number'
+            && typeof st.lastRenderAgeMs === 'number'
+            && st.lastTickAgeMs >= wedgeMs
+            && st.lastRenderAgeMs >= wedgeMs
+            && now - lastChange >= STALL_MS
+          if (clientFrozenCandidate) {
+            let confirmed = !(activityProbe && pid)
+            if (activityProbe && pid) {
+              let effAct: ActivityVerdict | null = tickAct ?? lastActVerdict
+              if (effAct === null) effAct = await activityProbe(pid, now - lastChange)
+              if (effAct) lastActVerdict = effAct
+              confirmed = Boolean(effAct && (effAct.kind === 'wedged' || effAct.kind === 'halted' || effAct.lowCpu === true))
+            }
+            if (confirmed) {
+              const stateTag = st.clientThreadState ? ` (${st.clientThreadState})` : ''
+              return {
+                outcome     : 'stalled',
+                pid         : await resolvePid(),
+                lastLine    : `client thread frozen at ${st.screen}${stateTag} — no tick/render for ${fmtDur(Math.min(st.lastTickAgeMs!, st.lastRenderAgeMs!))}`,
+                crashSummary: st.clientThreadStack || undefined,
+              }
+            }
           }
           if (!portAt) {
             portAt = now
