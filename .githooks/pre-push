@@ -20,10 +20,10 @@ pnpm install --frozen-lockfile
 base=$(git rev-parse --verify --quiet @{upstream} 2>/dev/null || true)
 if [ -n "$base" ]; then
   echo "pre-push: running tests affected since $base"
-  pnpm exec vitest run --changed "$base"
+  MCTOOLS_LIVE_MC= pnpm exec vitest run --changed "$base"
 else
   echo 'pre-push: no upstream tracking branch — running full suite'
-  pnpm test
+  MCTOOLS_LIVE_MC= pnpm test
 fi
 
 echo 'pre-push: ✔ fast gate passed — pushing.'

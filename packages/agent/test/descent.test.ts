@@ -10,7 +10,7 @@ const { execCmd, sendCommand, state } = await import('../src/index.ts')
 
 // Smooth jetpack descent with a local 100ms decider.
 //
-// Run via `pnpm -C mc-tools --filter @mctools/agent exec vitest run test/descent.test.ts` with MC live.
+// Run via `MCTOOLS_LIVE_MC=1 pnpm -C mc-tools --filter @mctools/agent exec vitest run test/descent.test.ts` with MC live.
 // Repeatable: pre-checks the suit, ascends ~45 blocks on jetpack thrust,
 // faces down, then lands itself. Watch the y/my/thrust log.
 //
@@ -44,7 +44,7 @@ async function pingQuick(): Promise<boolean> {
     return false
   }
 }
-const LIVE = await pingQuick()
+const LIVE = process.env.MCTOOLS_LIVE_MC === '1' && await pingQuick()
 
 const sleep = async (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
 

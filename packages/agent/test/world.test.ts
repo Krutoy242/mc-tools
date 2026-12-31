@@ -1,3 +1,4 @@
+import process from 'node:process'
 import { describe, expect, it } from 'vitest'
 
 interface WinvSlot { id?: string, n?: number }
@@ -16,7 +17,7 @@ async function pingQuick(): Promise<boolean> {
     return false
   }
 }
-const LIVE = await pingQuick()
+const LIVE = process.env.MCTOOLS_LIVE_MC === '1' && await pingQuick()
 
 const num = (s: string): number => Number((s.match(/-?\d+/) ?? ['NaN'])[0])
 
