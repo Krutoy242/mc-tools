@@ -52,8 +52,8 @@ export type LauncherConfig = z.infer<typeof LauncherConfigSchema>
 export const ReadyConfigSchema = z.object({
   /** Pack-specific "fully ready" log line (regex), e.g. a world-join message. */
   logPattern: z.string().optional(),
-  /** A port that starts accepting connections once the pack is ready (optional). */
-  tcpPort   : z.number().int().positive().optional(),
+  /** A port that starts accepting connections once the pack is ready (optional; 0 disables an inherited default). */
+  tcpPort   : z.number().int().min(0).max(65535).optional(),
   /** Universal fallback: "loaded" if the log stays quiet this long after FML. */
   quietMs   : z.number().int().positive().default(8000),
   /** Absolute ceiling before giving up on a boot. */

@@ -125,11 +125,15 @@ function trimLine(s: string, max = 100): string {
   return t.length > max ? `${t.slice(0, max)}…` : t
 }
 
+function activeTcpPort(port?: number): number | undefined {
+  return port && port > 0 ? port : undefined
+}
+
 /** Readiness config → monitor signals (all mod-agnostic, layers optional). */
 function readySignals(ready: ReadyConfig) {
   return {
     readyPattern: ready.logPattern ? new RegExp(ready.logPattern, 'i') : undefined,
-    readyPort   : ready.tcpPort,
+    readyPort   : activeTcpPort(ready.tcpPort),
     quietMs     : ready.quietMs,
     maxMs       : ready.maxMs,
   }
@@ -139,7 +143,7 @@ function readySignals(ready: ReadyConfig) {
 function probeSignals(ready: ReadyConfig) {
   return {
     pattern: ready.logPattern ? new RegExp(ready.logPattern, 'i') : undefined,
-    port   : ready.tcpPort,
+    port   : activeTcpPort(ready.tcpPort),
   }
 }
 
@@ -934,7 +938,7 @@ export async function runStatus(
     for (const d of v.diagnostics.split('\n')) out(`DIAG    ${d}`)
   }
   if (!v.telemetry && !target.isServer) {
-    out(`AGENT   reachable=false (port=${target.ready.tcpPort ?? 'none'})`)
+    out(`AGENT   reachable=false (port=${activeTcpPort(target.ready.tcpPort) ?? 'none'})`)
   }
   for (const line of formatTelemetryLines(v.telemetry)) out(line)
   for (const l of logs) {

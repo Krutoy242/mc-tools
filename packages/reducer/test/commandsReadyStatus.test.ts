@@ -14,6 +14,7 @@ function mkPack(): string {
   mkdirSync(join(dir, 'crash-reports'), { recursive: true })
   copyFileSync(resolve(__dirname, 'fixtures/pack/mods/alpha.jar'), join(dir, 'mods', 'alpha.jar'))
   writeFileSync(join(dir, 'minecraftinstance.json'), JSON.stringify({ baseModLoader: { minecraftVersion: '1.12.2' }, installedAddons: [] }))
+  writeFileSync(join(dir, 'reducer.config.yml'), 'ready:\n  tcpPort: 0\n')
   return dir
 }
 

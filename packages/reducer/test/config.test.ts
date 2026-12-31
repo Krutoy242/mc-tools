@@ -41,6 +41,14 @@ describe('config loading and schema', () => {
     expect(cfg.provided).toEqual([419286, 'mixinbooter'])
   })
 
+  it('allows ready.tcpPort: 0 to disable an inherited default port', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'reducer-cfg-port0-'))
+    temps.push(dir)
+    writeFileSync(join(dir, 'reducer.config.yml'), 'ready:\n  tcpPort: 0\n', 'utf8')
+    const cfg = await getConfig(dir)
+    expect(cfg.ready.tcpPort).toBe(0)
+  })
+
   it('tsdown config copies src/reducer.config.yml into dist/', async () => {
     const tsdownPath = resolve(__dirname, '../tsdown.config.ts')
     const raw = await import('node:fs/promises').then(async fs => fs.readFile(tsdownPath, 'utf8'))
