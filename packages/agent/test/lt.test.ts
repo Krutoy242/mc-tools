@@ -9,14 +9,20 @@ import {
   boxToUV,
   buildFromSpec,
   buildFromSpecFile,
+  compileShapeSpec,
+  encodeTransformableBox,
   findVanillaJar,
   hexToArgbInt,
   LtBuilder,
   mirrorBoxX,
+  mirrorShapeSpecX,
   mirrorSliceX,
+  mirrorTransformableX,
   parseSliceId,
   rotateBoxY,
+  rotateShapeSpecY,
   rotateSliceY,
+  rotateTransformableY,
   SLICE_ID,
   TextureAtlasIndex,
   withItemDisplayName,
@@ -585,5 +591,222 @@ describe('lt tools', () => {
     writeFileSync(join(dir, 'g16.json'), JSON.stringify({ grid: 16, palette: { a: 'minecraft:stone' }, boxes: [['a', 0, 0, 0, 2, 2, 2]] }))
     writeFileSync(join(dir, 'g32.json'), JSON.stringify({ extends: './g16.json', grid: 32 }))
     expect(() => buildFromSpecFile(join(dir, 'g32.json'))).toThrow(/Cannot extend spec with grid=16 using grid=32/)
+  })
+
+  it('compiles and validates itemHolders with exact NBT encoding and overlap detection', () => {
+    const res = buildFromSpec({
+      grid       : 32,
+      name       : 'Holder Box',
+      palette    : { glass: 'minecraft:stained_glass:5', dark: 'minecraft:concrete:15' },
+      boxes      : [['dark', 0, 0, 0, 4, 4, 4]],
+      itemHolders: [{
+        name    : 'Endest Pearl',
+        item    : 'avaritia:endest_pearl',
+        frame   : [9, 26, 15, 23, 40, 17],
+        box     : [8, 25, 25, 24, 41, 26],
+        block   : 'glass',
+        facing  : 'south',
+        topRight: [1, 1, 0],
+      }],
+    })
+    expect(res.snbt).toContain('id:"item_holder"')
+    expect(res.snbt).toContain('id:"avaritia:endest_pearl",Count:1b,Damage:0s')
+    expect(res.snbt).toContain('frame:[I;9,26,15,23,40,17,32]')
+    expect(res.snbt).toContain('facing:3')
+    expect(res.snbt).not.toContain('noClip:1b')
+
+    // Reject cross-tree overlap between itemHolder box and base tiles
+    expect(() => buildFromSpec({
+      grid       : 16,
+      palette    : { a: 'minecraft:stone' },
+      boxes      : [['a', 0, 0, 0, 8, 8, 8]],
+      itemHolders: [{ item: 'minecraft:diamond', frame: [2, 2, 2, 6, 6, 6], box: [2, 2, 2, 4, 4, 4], block: 'a' }],
+    })).toThrow(/Cross-structure overlap/)
+
+    // Reject non-integer frame/box, invalid meta/count/topRight
+    expect(() => buildFromSpec({
+      grid       : 16,
+      palette    : { a: 'minecraft:stone' },
+      boxes      : [['a', 0, 0, 0, 2, 2, 2]],
+      itemHolders: [{ item: 'minecraft:diamond', frame: [1.5, 2, 2, 6, 6, 6] }],
+    })).toThrow(/frame/)
+    expect(() => buildFromSpec({
+      grid       : 16,
+      palette    : { a: 'minecraft:stone' },
+      boxes      : [['a', 0, 0, 0, 2, 2, 2]],
+      itemHolders: [{ item: 'minecraft:diamond', frame: [1, 2, 2, 6, 6, 6], box: [1, 2, 2, 4, 4] as unknown as [number, number, number, number, number, number] }],
+    })).toThrow(/box/)
+    expect(() => buildFromSpec({
+      grid       : 16,
+      palette    : { a: 'minecraft:stone' },
+      boxes      : [['a', 0, 0, 0, 2, 2, 2]],
+      itemHolders: [{ item: 'minecraft:diamond', frame: [1, 2, 2, 6, 6, 6], topRight: [Number.NaN, 1, 0] }],
+    })).toThrow(/topRight/)
+    expect(() => buildFromSpec({
+      grid       : 16,
+      palette    : { a: 'minecraft:stone' },
+      boxes      : [['a', 0, 0, 0, 2, 2, 2]],
+      itemHolders: [{ item: 'minecraft:diamond', frame: [1, 2, 2, 6, 6, 6], count: 0 }],
+    })).toThrow(/count/)
+    expect(() => buildFromSpec({
+      grid       : 16,
+      palette    : { a: 'minecraft:stone' },
+      boxes      : [['a', 0, 0, 0, 2, 2, 2]],
+      itemHolders: [{ item: 'minecraft:diamond', frame: [1, 2, 2, 6, 6, 6], meta: 40000 }],
+    })).toThrow(/meta/)
+  })
+
+  it('encodes LittleTransformableBox shapes, flip bits, symmetry, and invariants', () => {
+    // Bit-packing + negative indicator + int16 short packing
+    const raw = encodeTransformableBox([0, 0, 0, 4, 4, 4], { eun: [-1, 0, 2] }, ['up'])
+    expect(raw.length).toBe(8)
+    expect(raw[6]).toBeLessThan(0)
+    expect(raw[6] & (1 << 25)).not.toBe(0) // UP ordinal 1 -> bit 25
+    expect(raw[6] & (1 << 0)).not.toBe(0) // eun.x
+    expect(raw[6] & (1 << 1)).toBe(0) // eun.y == 0
+    expect(raw[6] & (1 << 2)).not.toBe(0) // eun.z
+    expect(raw[7]).toBe(((-1 & 0xFFFF) << 16) | 2)
+
+    // Reject empty delta and out-of-AABB delta
+    expect(() => encodeTransformableBox([0, 0, 0, 4, 4, 4], {})).toThrow(/no non-zero/)
+    expect(() => encodeTransformableBox([0, 0, 0, 4, 4, 4], { eun: [1, 0, 0] })).toThrow(/outside box/)
+
+    // inner_corner & outer_corner flip bits match LittleShape bytecode
+    const ic1 = compileShapeSpec({ type: 'inner_corner', mat: 'a', box: [0, 0, 0, 4, 4, 4], corner: 'eun', facing: 'up' })
+    expect(ic1.corners.eun).toEqual([0, -4, 0])
+    expect(ic1.flipped).toEqual(['up']) // up corners=[wun,wus,eus,eun]; eun is [3] != [0],[2]
+    const oc1 = compileShapeSpec({ type: 'outer_corner', mat: 'a', box: [0, 0, 0, 4, 4, 4], corner: 'wun', facing: 'up' })
+    expect(Object.keys(oc1.corners).sort()).toEqual(['eun', 'wun', 'wus'])
+    expect(oc1.flipped).toEqual([]) // wun is [0]
+
+    // mirrorX is an involution for both raw and high-level shapes
+    const rawC = compileShapeSpec({ type: 'transformable', mat: 'a', box: [4, 0, 4, 12, 8, 12], corners: { eun: [-2, -1, 1] }, flipped: ['up', 'east'] })
+    const m2 = mirrorTransformableX(mirrorTransformableX(rawC, 16), 16)
+    expect(m2.bBox).toEqual(rawC.bBox)
+    const icM2 = mirrorShapeSpecX(mirrorShapeSpecX({ type: 'inner_corner', mat: 'a', box: [4, 0, 4, 10, 6, 10], corner: 'eun', facing: 'up' }, 16), 16)
+    expect(compileShapeSpec(icM2).bBox).toEqual(compileShapeSpec({ type: 'inner_corner', mat: 'a', box: [4, 0, 4, 10, 6, 10], corner: 'eun', facing: 'up' }).bBox)
+
+    // rot4 is a 4-turn identity
+    let cur = rawC
+    for (let i = 0; i < 4; i++) cur = rotateTransformableY(cur, 16, 16, 1)
+    expect(cur.bBox).toEqual(rawC.bBox)
+    let curS: Parameters<typeof rotateShapeSpecY>[0] = { type: 'outer_corner', mat: 'a', box: [4, 0, 4, 10, 6, 10], corner: 'eus', facing: 'up' }
+    for (let i = 0; i < 4; i++) curS = rotateShapeSpecY(curS, 16, 16, 1)
+    expect(compileShapeSpec(curS).bBox).toEqual(compileShapeSpec({ type: 'outer_corner', mat: 'a', box: [4, 0, 4, 10, 6, 10], corner: 'eus', facing: 'up' }).bBox)
+
+    // pillar, wall, pyramid (sharp & frustum + odd span rejection)
+    const pil = compileShapeSpec({ type: 'pillar', mat: 'a', from: [4, 0, 4, 8, 4, 8], to: [10, 12, 6, 14, 16, 10] })
+    expect(pil.box).toEqual([4, 0, 4, 14, 16, 10])
+    expect(pil.bBox[6]).toBeLessThan(0)
+    const wall = compileShapeSpec({ type: 'wall', mat: 'a', direction: 'y', from: [2, 0, 2, 4, 10, 6], to: [14, 0, 6, 16, 10, 10] })
+    expect(wall.bBox[6]).toBeLessThan(0)
+    const pyr = compileShapeSpec({ type: 'pyramid', mat: 'a', box: [8, 0, 8, 24, 12, 24], facing: 'up' })
+    expect(pyr.corners.eun).toEqual([-8, 0, 8])
+    expect(pyr.corners.wus).toEqual([8, 0, -8])
+    const frus = compileShapeSpec({ type: 'pyramid', mat: 'a', box: [8, 0, 8, 24, 12, 24], facing: 'up', inset: [2, 4] })
+    expect(frus.corners.eun).toEqual([-2, 0, 4])
+    expect(() => compileShapeSpec({ type: 'pyramid', mat: 'a', box: [8, 0, 8, 23, 12, 24], facing: 'up' })).toThrow(/odd face span/)
+
+    // JSON spec round-trip with shapes in boxes/rot4 + cross-cell + exactVolume + fillBox bounds
+    const built = buildFromSpec({
+      grid   : 32,
+      name   : 'Shape Demo',
+      palette: { s: 'minecraft:stone', m: 'tconevo:metal_block:1' },
+      boxes  : [
+        ['m', 0, 0, 0, 32, 2, 32],
+        { type: 'pyramid', mat: 's', box: [8, 2, 8, 24, 14, 24], facing: 'up' },
+      ],
+      rot4: [
+        { type: 'pillar', mat: 's', from: [2, 2, 2, 5, 4, 5], to: [5, 10, 5, 8, 12, 8] },
+      ],
+      checks: { maxTiles: 10, supportY: 2, exactVolume: { m: 2048 } },
+    })
+    expect(built.totalTiles).toBe(6)
+    expect(built.totalWedges).toBe(5)
+
+    // Cross-cell rejection & fillBox out-of-bounds throw & exactVolume rejection
+    expect(() => buildFromSpec({
+      grid   : 16,
+      palette: { s: 'minecraft:stone' },
+      boxes  : [{ type: 'pyramid', mat: 's', box: [0, 8, 0, 16, 24, 16], facing: 'up' }],
+    })).toThrow(/crosses a 1x1x1 block boundary/)
+    expect(() => {
+      const b = new LtBuilder(16, 16, 16, 16, { s: 'minecraft:stone' })
+      b.fillBox(-1, 0, 0, 4, 4, 4, 's')
+    }).toThrow(/out of canvas bounds/)
+    expect(() => buildFromSpec({
+      grid   : 32,
+      palette: { m: 'tconevo:metal_block:1' },
+      boxes  : [{ type: 'pyramid', mat: 'm', box: [0, 0, 0, 16, 8, 16], facing: 'up' }],
+      checks : { exactVolume: { m: 2048 } },
+    })).toThrow(/sloped wedges/)
+
+    // Overlapping transformables rejected
+    expect(() => buildFromSpec({
+      grid   : 32,
+      palette: { s: 'minecraft:stone' },
+      boxes  : [
+        { type: 'pyramid', mat: 's', box: [0, 0, 0, 16, 8, 16], facing: 'up' },
+        { type: 'pyramid', mat: 's', box: [8, 0, 8, 24, 8, 24], facing: 'up' },
+      ],
+    })).toThrow(/overlaps shape/)
+
+    // supportY detects floating transformable and allows flat-top transformable support
+    expect(() => buildFromSpec({
+      grid   : 32,
+      palette: { s: 'minecraft:stone' },
+      boxes  : [
+        ['s', 0, 0, 0, 8, 2, 8],
+        { type: 'pyramid', mat: 's', box: [16, 2, 16, 24, 8, 24], facing: 'up' },
+      ],
+      checks: { supportY: 2 },
+    })).toThrow(/no support on layer 1/)
+    expect(() => buildFromSpec({
+      grid   : 32,
+      palette: { s: 'minecraft:stone' },
+      boxes  : [
+        { type: 'pyramid', mat: 's', box: [8, 0, 8, 24, 8, 24], facing: 'down' },
+        ['s', 12, 8, 12, 20, 10, 20],
+      ],
+      checks: { supportY: 8 },
+    })).not.toThrow()
+
+    // Inverted pyramid ending at y=8 does NOT provide full AABB support at y=6
+    expect(() => buildFromSpec({
+      grid   : 32,
+      palette: { s: 'minecraft:stone' },
+      boxes  : [
+        { type: 'pyramid', mat: 's', box: [8, 0, 8, 24, 8, 24], facing: 'down' },
+        ['s', 8, 6, 8, 10, 7, 10],
+      ],
+      checks: { supportY: 6 },
+    })).toThrow(/Unsupported voxel/)
+
+    // Unknown shape key rejected & numeric facing (0..5) accepted on itemHolders
+    expect(() => buildFromSpec({
+      grid   : 32,
+      palette: { s: 'minecraft:stone' },
+      boxes  : [{ type: 'pyramid', mat: 's', box: [8, 0, 8, 24, 8, 24], facing: 'up', insets: 2 } as unknown as Parameters<typeof buildFromSpec>[0]['boxes'][0]],
+    })).toThrow(/unknown key "insets"/)
+    expect(() => buildFromSpec({
+      grid       : 32,
+      palette    : { s: 'minecraft:stone' },
+      boxes      : [['s', 0, 0, 0, 4, 4, 4]],
+      itemHolders: [{ item: 'minecraft:ender_pearl', frame: [8, 8, 8, 16, 16, 16], facing: 3 }],
+    })).not.toThrow()
+    expect(() => buildFromSpec({
+      grid       : 32,
+      palette    : { s: 'minecraft:stone' },
+      boxes      : [['s', 0, 0, 0, 4, 4, 4]],
+      itemHolders: [{ item: 'minecraft:ender_pearl', frame: [8, 8, 8, 16, 16, 16], facing: 6 }],
+    })).toThrow(/0\.\.5/)
+
+    // Diagonal equal-span wall rotation preserves true 90-degree geometry
+    const diagWall: Parameters<typeof rotateShapeSpecY>[0] = { type: 'wall', mat: 's', direction: 'y', from: [4, 0, 4, 8, 8, 8], to: [12, 0, 12, 16, 8, 16] }
+    const rw = compileShapeSpec(rotateShapeSpecY(diagWall, 16, 16, 1))
+    expect(rw.box).toEqual([16, 0, 4, 28, 8, 16])
+    let rw4 = diagWall
+    for (let i = 0; i < 4; i++) rw4 = rotateShapeSpecY(rw4, 16, 16, 1)
+    expect(compileShapeSpec(rw4).bBox).toEqual(compileShapeSpec(diagWall).bBox)
   })
 })

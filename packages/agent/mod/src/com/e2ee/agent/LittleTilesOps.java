@@ -82,6 +82,23 @@ final class LittleTilesOps {
         }
     }
 
+    private static Object getLtConfigSurvival() {
+        try {
+            Class<?> ltCls = Class.forName("com.creativemd.littletiles.LittleTiles");
+            Object cfg = ltCls.getField("CONFIG").get(null);
+            if (cfg == null) {
+                return null;
+            }
+            Object build = cfg.getClass().getField("build").get(cfg);
+            if (build == null) {
+                return null;
+            }
+            return build.getClass().getField("survival").get(build);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static File resolveOutputFile(String customPath, String defaultRel) {
         File gameDir = Mc.gameDirSafe();
         if (customPath != null && !customPath.trim().isEmpty()) {
@@ -407,8 +424,12 @@ final class LittleTilesOps {
         int overlaps;
         int slopes;
         boolean hasTranslucent;
+        int minTransparency = 255;
+        int maxGrid = 1;
         final List<String> invalidBlocks = new ArrayList<String>();
         final Map<String, Integer> blockCounts = new HashMap<String, Integer>();
+        final List<Object> allBoxes = new ArrayList<Object>();
+        final List<Integer> allGrids = new ArrayList<Integer>();
     }
 
     private static void inspectPreviewsRecursive(
@@ -452,13 +473,18 @@ final class LittleTilesOps {
             Object p = mGet.invoke(previews, Integer.valueOf(i));
             Object b = fBox.get(p);
             boxes[i] = b;
+            if (g > stats.maxGrid) {
+                stats.maxGrid = g;
+            }
+            stats.allBoxes.add(b);
+            stats.allGrids.add(Integer.valueOf(g));
             if (transformableCls.isInstance(b)) {
                 stats.slopes++;
             }
             if (Boolean.TRUE.equals(mHasColor.invoke(p))) {
                 int col = ((Number) mGetColor.invoke(p)).intValue();
                 int alpha = (col >>> 24) & 0xFF;
-                if (alpha < 255) {
+                if (alpha < stats.minTransparency) {
                     stats.hasTranslucent = true;
                 }
             }
@@ -497,14 +523,6 @@ final class LittleTilesOps {
                         Integer prev = stats.blockCounts.get(key);
                         stats.blockCounts.put(key, Integer.valueOf(prev == null ? 1 : prev.intValue() + 1));
                     }
-                }
-            }
-        }
-
-        for (int i = 0; i < n; i++) {
-            for (int j = i + 1; j < n; j++) {
-                if (Boolean.TRUE.equals(mIntersects.invoke(null, boxes[i], boxes[j]))) {
-                    stats.overlaps++;
                 }
             }
         }
@@ -553,7 +571,18 @@ final class LittleTilesOps {
                 Class<?> itemCls = Class.forName("net.minecraft.item.Item");
                 Class<?> stackCls = Class.forName("net.minecraft.item.ItemStack");
 
+                Object cfgGen = getLtConfigGeneral();
+                Object cfgSurv = getLtConfigSurvival();
+                int maxAllowedDensity = readConfigInt(cfgGen, "maxAllowedDensity", 2048);
+                int maxPlaceBlocks = readConfigInt(cfgSurv, "maxPlaceBlocks", 512);
+                int minTransparency = readConfigInt(cfgSurv, "minimumTransparency", 255);
+                double dyeVolume = readConfigDouble(cfgGen, "dyeVolume", 2.0);
+                Method mBoxCopy = boxCls.getMethod("copy");
+                Method mBoxConvert = boxCls.getMethod("convertTo", int.class, int.class);
+                Method mIntersects = boxCls.getMethod("intersectsWith", boxCls, boxCls);
+
                 VerifyStats stats = new VerifyStats();
+                stats.minTransparency = minTransparency;
                 inspectPreviewsRecursive(
                     previews, previewsCls, previewCls, boxCls, transformableCls, actionCls, stateCls,
                     previewsCls.getMethod("size"),
@@ -567,9 +596,30 @@ final class LittleTilesOps {
                     previewCls.getMethod("getMeta"),
                     blockCls.getMethod("func_176203_a", int.class),
                     actionCls.getMethod("isBlockValid", stateCls),
-                    boxCls.getMethod("intersectsWith", boxCls, boxCls),
+                    mIntersects,
                     stats
                 );
+
+                int totalBoxCount = stats.allBoxes.size();
+                Object[] normBoxes = new Object[totalBoxCount];
+                for (int i = 0; i < totalBoxCount; i++) {
+                    Object b = stats.allBoxes.get(i);
+                    int bg = stats.allGrids.get(i).intValue();
+                    if (bg != stats.maxGrid) {
+                        Object copy = mBoxCopy.invoke(b);
+                        mBoxConvert.invoke(copy, Integer.valueOf(bg), Integer.valueOf(stats.maxGrid));
+                        normBoxes[i] = copy;
+                    } else {
+                        normBoxes[i] = b;
+                    }
+                }
+                for (int i = 0; i < totalBoxCount; i++) {
+                    for (int j = i + 1; j < totalBoxCount; j++) {
+                        if (Boolean.TRUE.equals(mIntersects.invoke(null, normBoxes[i], normBoxes[j]))) {
+                            stats.overlaps++;
+                        }
+                    }
+                }
 
                 int worst = 0;
                 for (Integer v : stats.blockCounts.values()) {
@@ -577,10 +627,6 @@ final class LittleTilesOps {
                         worst = v.intValue();
                     }
                 }
-
-                Object cfgGen = getLtConfigGeneral();
-                int maxAllowedDensity = readConfigInt(cfgGen, "maxAllowedDensity", 2048);
-                double dyeVolume = readConfigDouble(cfgGen, "dyeVolume", 2.0);
                 double dyeToBlockPct = colorIngCls.getField("dyeToBlockPercentage").getFloat(null);
                 double pureCMYKUnit = dyeToBlockPct * dyeVolume;
 
@@ -607,7 +653,7 @@ final class LittleTilesOps {
                 boolean budgetOk = maxBoxes <= 0 || bounds.tileCount <= maxBoxes;
                 boolean blocksOk = stats.invalidBlocks.isEmpty();
                 boolean disjointOk = stats.overlaps == 0;
-                boolean volOk = totalVol <= 512.0;
+                boolean volOk = totalVol <= (double) maxPlaceBlocks;
                 boolean opaqueOk = !stats.hasTranslucent;
                 boolean ok = densityOk && budgetOk && blocksOk && disjointOk && volOk && opaqueOk;
 

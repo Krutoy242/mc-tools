@@ -1,5 +1,22 @@
+import type {
+  AxisName,
+  Box6,
+  CornerName,
+  FacingName,
+  TransformableDef,
+  TransformableShapeSpec,
+  Vec3,
+} from './shapes.ts'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname } from 'pathe'
+import {
+  compileShapeSpec,
+  isShapeSpec,
+  isTransformableTopFlat,
+  mirrorShapeSpecX,
+  rotateShapeSpecY,
+  transformableBottomFootprint,
+} from './shapes.ts'
 
 /**
  * Verified LittleTiles v1.5.87 offline 7-int sliceID table (`[I;x0,y0,z0,x1,y1,z1,sliceID]`).
@@ -392,6 +409,18 @@ export type EmitterDef
   = | (EmitterBaseDef & { at: [number, number, number], box?: [number, number, number, number, number, number] })
     | (EmitterBaseDef & { at?: [number, number, number], box: [number, number, number, number, number, number] })
 
+export interface ItemHolderDef {
+  item     : string
+  meta?    : number
+  count?   : number
+  frame    : [number, number, number, number, number, number]
+  box?     : [number, number, number, number, number, number]
+  block?   : string
+  facing?  : number | 'down' | 'up' | 'north' | 'south' | 'west' | 'east'
+  topRight?: [number, number, number]
+  name?    : string
+}
+
 export interface SoundClickDef {
   sound  : string
   volume?: number
@@ -482,7 +511,7 @@ function formatStructureSnbt(
     const cx = Math.max(1, Math.floor((min[0] + max[0]) / 2))
     const cy = Math.max(1, Math.floor((min[1] + max[1]) / 2))
     const cz = Math.max(1, Math.floor((min[2] + max[2]) / 2))
-    return `{id:"advancedDoor",name:"${escapedName}",axisCenter:[I;${cx - 1},${cy - 1},${cz - 1},${cx + 1},${cy + 1},${cz + 1},${grid}],duration:2,interpolation:0,stayAnimated:0b,noClip:1b,sounds:0b,disableRightClick:0b,activateParent:0b,events:[{id:"sound-event",tick:0,activated:0b,sound:"${soundId}",volume:${vol},pitch:${pitch},opening:1b},{id:"sound-event",tick:0,activated:0b,sound:"${soundId}",volume:${vol},pitch:${pitch},opening:0b}],animation:{},state:{state:0,mode:"TOGGLE",delay:0}}`
+    return `{id:"advancedDoor",name:"${escapedName}",axisCenter:[I;${cx - 1},${cy - 1},${cz - 1},${cx + 1},${cy + 1},${cz + 1},${grid}],duration:1,interpolation:0,stayAnimated:0b,noClip:0b,sounds:0b,disableRightClick:0b,activateParent:0b,events:[{id:"sound-event",tick:0,activated:0b,sound:"${soundId}",volume:${vol},pitch:${pitch},opening:1b},{id:"sound-event",tick:0,activated:0b,sound:"${soundId}",volume:${vol},pitch:${pitch},opening:0b}],animation:{},state:{state:0,mode:"TOGGLE",delay:0}}`
   }
   const m = typeof onClick.message === 'string' ? { text: onClick.message } : onClick.message
   if (typeof m.text !== 'string' || !m.text.length) {
@@ -564,6 +593,97 @@ function buildEmitterChildSnbt(
   }
 }
 
+function floatToRawIntBits(f: number): number {
+  const buf = new ArrayBuffer(4)
+  const view = new DataView(buf)
+  view.setFloat32(0, f, false)
+  return view.getInt32(0, false)
+}
+
+const FACING_ORDINAL: Record<string, number> = {
+  down : 0,
+  up   : 1,
+  north: 2,
+  south: 3,
+  west : 4,
+  east : 5,
+}
+
+function buildItemHolderChildSnbt(
+  def: ItemHolderDef,
+  idx: number,
+  width: number,
+  height: number,
+  length: number,
+  grid: number,
+  resolveBlockId: (ref: string) => string,
+  ownerPath: string,
+  nextOwnerId: () => number
+): InternalCompileResult {
+  const label = `ItemHolder #${idx}`
+  const f = def.frame
+  if (!Array.isArray(f) || f.length !== 6) {
+    throw new TypeError(`${label}: frame must be [x0,y0,z0,x1,y1,z1]`)
+  }
+  for (const n of f) {
+    if (typeof n !== 'number' || !Number.isInteger(n)) {
+      throw new TypeError(`${label}: frame coordinates must be integers, got ${JSON.stringify(f)}`)
+    }
+  }
+  const [fx0, fy0, fz0, fx1, fy1, fz1] = f
+  if (fx0 < 0 || fy0 < 0 || fz0 < 0 || fx1 > width || fy1 > height || fz1 > length || fx0 >= fx1 || fy0 >= fy1 || fz0 >= fz1) {
+    throw new RangeError(`${label}: frame bounds (${fx0},${fy0},${fz0})-(${fx1},${fy1},${fz1}) invalid for canvas ${width}x${height}x${length}`)
+  }
+  const tb = def.box ?? [fx0, fy0, fz0, fx0 + 1, fy0 + 1, fz0 + 1]
+  if (!Array.isArray(tb) || tb.length !== 6) {
+    throw new TypeError(`${label}: box must be [x0,y0,z0,x1,y1,z1]`)
+  }
+  for (const n of tb) {
+    if (typeof n !== 'number' || !Number.isInteger(n)) {
+      throw new TypeError(`${label}: box coordinates must be integers, got ${JSON.stringify(tb)}`)
+    }
+  }
+  const [bx0, by0, bz0, bx1, by1, bz1] = tb
+  if (bx0 < 0 || by0 < 0 || bz0 < 0 || bx1 > width || by1 > height || bz1 > length || bx0 >= bx1 || by0 >= by1 || bz0 >= bz1) {
+    throw new RangeError(`${label}: box bounds (${bx0},${by0},${bz0})-(${bx1},${by1},${bz1}) invalid for canvas ${width}x${height}x${length}`)
+  }
+  if (typeof def.item !== 'string' || !def.item.includes(':')) {
+    throw new Error(`${label}: item must be a valid "modid:name" ID`)
+  }
+  const blockId = normalizeBlockId(def.block ? resolveBlockId(def.block) : 'minecraft:iron_block')
+  const hb = new LtBuilder(width, height, length, grid, { h: blockId })
+  hb.box('h', bx0, by0, bz0, bx1, by1, bz1)
+  const nameRaw = def.name ?? `Item Holder ${idx}`
+  const compiled = hb.compileOwn(`${ownerPath}/item_holder:${nameRaw}#${idx}`, nextOwnerId())
+  if (compiled.totalTiles === 0) {
+    throw new Error(`ItemHolder "${nameRaw}" produced 0 tiles`)
+  }
+  const facingOrd = typeof def.facing === 'number'
+    ? def.facing
+    : FACING_ORDINAL[(def.facing ?? 'south').toLowerCase()]
+  if (facingOrd === undefined || !Number.isInteger(facingOrd) || facingOrd < 0 || facingOrd > 5) {
+    throw new RangeError(`${label}: invalid facing ${JSON.stringify(def.facing)}`)
+  }
+  const tr = def.topRight ?? [1, 1, 0]
+  if (!Array.isArray(tr) || tr.length !== 3 || tr.some(n => typeof n !== 'number' || !Number.isFinite(n))) {
+    throw new TypeError(`${label}: topRight must be [x,y,z] finite numbers`)
+  }
+  const count = def.count ?? 1
+  const meta = def.meta ?? 0
+  if (!Number.isInteger(count) || count < 1 || count > 127) {
+    throw new RangeError(`${label}: count must be integer in 1..127, got ${count}`)
+  }
+  if (!Number.isInteger(meta) || meta < 0 || meta > 32767) {
+    throw new RangeError(`${label}: meta must be integer in 0..32767, got ${meta}`)
+  }
+  const itemId = escapeSnbtString(def.item)
+  const structSnbt = `{id:"item_holder",name:"${escapeSnbtString(nameRaw)}",frame:[I;${fx0},${fy0},${fz0},${fx1},${fy1},${fz1},${grid}],facing:${facingOrd},topRight:[I;${floatToRawIntBits(tr[0])},${floatToRawIntBits(tr[1])},${floatToRawIntBits(tr[2])}],stack:{id:"${itemId}",Count:${count}b,Damage:${meta}s}}`
+  return {
+    ...compiled,
+    rawChildrenSnbt: [`{tiles:${compiled.tilesSnbt},structure:${structSnbt}}`],
+  }
+}
+
 /**
  * Multi-block LittleTiles offline builder (supports 1x1x1, 1x2x1, etc. at any valid grid).
  * Accepts both string material keys (`{ metal: 'tconevo:metal_block:1' }`) and legacy numeric keys.
@@ -571,18 +691,20 @@ function buildEmitterChildSnbt(
  * cross a 1x1x1 block boundary, and supports symmetry (`mirrorX`, `rot4`), children, emitters, and `onClick`.
  */
 export class LtBuilder {
-  readonly width           : number
-  readonly height          : number
-  readonly length          : number
-  readonly grid            : number
-  readonly voxels          : Int32Array
-  readonly wedges          : WedgeDef[] = []
-  readonly palette         : Map<number, string>
-  readonly keyToMat        : Map<string, number>
-  readonly matToKey        : Map<number, string>
-  private readonly children: RegisteredChild[] = []
-  private readonly emitters: EmitterDef[] = []
-  private rootOnClick?     : OnClickDef
+  readonly width              : number
+  readonly height             : number
+  readonly length             : number
+  readonly grid               : number
+  readonly voxels             : Int32Array
+  readonly wedges             : WedgeDef[] = []
+  readonly transformables     : TransformableDef[] = []
+  readonly palette            : Map<number, string>
+  readonly keyToMat           : Map<string, number>
+  readonly matToKey           : Map<number, string>
+  private readonly children   : RegisteredChild[] = []
+  private readonly emitters   : EmitterDef[] = []
+  private readonly itemHolders: ItemHolderDef[] = []
+  private rootOnClick?        : OnClickDef
 
   constructor(width: number, height: number, length: number, grid: number, palette: Record<string, string>) {
     if (!VALID_GRIDS.has(grid)) {
@@ -690,16 +812,16 @@ export class LtBuilder {
   }
 
   fillBox(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, mat: MatKey): void {
+    if (x0 >= x1 || y0 >= y1 || z0 >= z1) return
+    if (x0 < 0 || y0 < 0 || z0 < 0 || x1 > this.width || y1 > this.height || z1 > this.length) {
+      throw new RangeError(
+        `Box (${x0},${y0},${z0})-(${x1},${y1},${z1}) out of canvas bounds (${this.width}x${this.height}x${this.length})`
+      )
+    }
     const m = this.resolveMat(mat)
-    const sx0 = Math.max(0, x0)
-    const sy0 = Math.max(0, y0)
-    const sz0 = Math.max(0, z0)
-    const sx1 = Math.min(this.width, x1)
-    const sy1 = Math.min(this.height, y1)
-    const sz1 = Math.min(this.length, z1)
-    for (let y = sy0; y < sy1; y++) {
-      for (let z = sz0; z < sz1; z++) {
-        for (let x = sx0; x < sx1; x++) {
+    for (let y = y0; y < y1; y++) {
+      for (let z = z0; z < z1; z++) {
+        for (let x = x0; x < x1; x++) {
           this.voxels[this.idx(x, y, z)] = m
         }
       }
@@ -798,9 +920,78 @@ export class LtBuilder {
     this.wedges.push({ mat: m, x0, y0, z0, x1, y1, z1, sliceId })
   }
 
-  /** Place each box/wedge and its X-mirror across `axisX` (defaults to `width / 2`). */
-  mirrorX(items: BoxTuple[], axisX = this.width / 2): this {
+  /** Adds a LittleTransformableBox shape strictly inside a single 1x1x1 block cell. */
+  addTransformable(spec: TransformableShapeSpec<MatKey>): this {
+    const m = this.resolveMat(spec.mat)
+    const compiled = compileShapeSpec(spec)
+    const [x0, y0, z0, x1, y1, z1] = compiled.box
+    if (x0 < 0 || y0 < 0 || z0 < 0 || x1 > this.width || y1 > this.height || z1 > this.length) {
+      throw new RangeError(
+        `Shape ${spec.type} (${x0},${y0},${z0})-(${x1},${y1},${z1}) out of canvas bounds (${this.width}x${this.height}x${this.length})`
+      )
+    }
+    const g = this.grid
+    if (
+      floorDiv(x0, g) !== floorDiv(x1 - 1, g)
+      || floorDiv(y0, g) !== floorDiv(y1 - 1, g)
+      || floorDiv(z0, g) !== floorDiv(z1 - 1, g)
+    ) {
+      throw new Error(`Shape ${spec.type} (${x0},${y0},${z0})-(${x1},${y1},${z1}) crosses a 1x1x1 block boundary at grid=${g}`)
+    }
+    this.transformables.push({
+      mat    : m,
+      x0,
+      y0,
+      z0,
+      x1,
+      y1,
+      z1,
+      corners: compiled.corners,
+      flipped: compiled.flipped,
+      bBox   : compiled.bBox,
+      label  : spec.type,
+    })
+    return this
+  }
+
+  innerCorner(mat: MatKey, box: Box6, corner: CornerName, facing: FacingName, second?: boolean): this {
+    return this.addTransformable({ type: 'inner_corner', mat, box, corner, facing, ...second !== undefined ? { second } : {} })
+  }
+
+  outerCorner(mat: MatKey, box: Box6, corner: CornerName, facing: FacingName, second?: boolean): this {
+    return this.addTransformable({ type: 'outer_corner', mat, box, corner, facing, ...second !== undefined ? { second } : {} })
+  }
+
+  pillar(mat: MatKey, from: Box6, to: Box6, axis?: AxisName): this {
+    return this.addTransformable({ type: 'pillar', mat, from, to, ...axis !== undefined ? { axis } : {} })
+  }
+
+  wall(mat: MatKey, direction: AxisName, from: Box6, to: Box6): this {
+    return this.addTransformable({ type: 'wall', mat, direction, from, to })
+  }
+
+  pyramid(mat: MatKey, box: Box6, facing: FacingName, inset?: number | [number, number]): this {
+    return this.addTransformable({ type: 'pyramid', mat, box, facing, ...inset !== undefined ? { inset } : {} })
+  }
+
+  transformable(mat: MatKey, box: Box6, corners: Partial<Record<CornerName, Vec3>>, flipped?: FacingName[]): this {
+    return this.addTransformable({ type: 'transformable', mat, box, corners, ...flipped !== undefined ? { flipped } : {} })
+  }
+
+  /** Place each box/wedge/shape and its X-mirror across `axisX` (defaults to `width / 2`). */
+  mirrorX(items: (BoxTuple | TransformableShapeSpec<MatKey>)[], axisX = this.width / 2): this {
     for (const item of items) {
+      if (isShapeSpec(item)) {
+        const m = this.resolveMat(item.mat)
+        const c0 = compileShapeSpec(item)
+        this.addTransformable({ ...item, mat: m })
+        const mirrored = mirrorShapeSpecX({ ...item, mat: m }, axisX)
+        const c1 = compileShapeSpec(mirrored)
+        if (c0.bBox.join(',') !== c1.bBox.join(',')) {
+          this.addTransformable(mirrored)
+        }
+        continue
+      }
       const [mat, x0, y0, z0, x1, y1, z1, slice] = item
       const m = this.resolveMat(mat)
       const [mx0, my0, mz0, mx1, my1, mz1] = mirrorBoxX(x0, y0, z0, x1, y1, z1, axisX)
@@ -820,9 +1011,21 @@ export class LtBuilder {
     return this
   }
 
-  /** Place each box/wedge at 0°, 90°, 180°, and 270° around `(cx, cz)` (defaults to canvas center). */
-  rot4(items: BoxTuple[], cx = this.width / 2, cz = this.length / 2): this {
+  /** Place each box/wedge/shape at 0°, 90°, 180°, and 270° around `(cx, cz)` (defaults to canvas center). */
+  rot4(items: (BoxTuple | TransformableShapeSpec<MatKey>)[], cx = this.width / 2, cz = this.length / 2): this {
     for (const item of items) {
+      if (isShapeSpec(item)) {
+        const m = this.resolveMat(item.mat)
+        const seen = new Set<string>()
+        for (let step = 0; step < 4; step++) {
+          const rot = rotateShapeSpecY({ ...item, mat: m }, cx, cz, step)
+          const sig = compileShapeSpec(rot).bBox.join(',')
+          if (seen.has(sig)) continue
+          seen.add(sig)
+          this.addTransformable(rot)
+        }
+        continue
+      }
       const [mat, x0, y0, z0, x1, y1, z1, slice] = item
       const m = this.resolveMat(mat)
       if (slice !== undefined) {
@@ -850,6 +1053,12 @@ export class LtBuilder {
   /** Add a particle emitter child structure (color accepts `#RRGGBB`, `#AARRGGBB`, or signed int32). */
   addEmitter(def: EmitterDef): this {
     this.emitters.push(def)
+    return this
+  }
+
+  /** Add a LittleItemHolder child structure displaying an ItemStack inside `frame`. */
+  addItemHolder(def: ItemHolderDef): this {
+    this.itemHolders.push(def)
     return this
   }
 
@@ -904,11 +1113,24 @@ export class LtBuilder {
             wedgeAabbVoxels += (w.x1 - w.x0) * (w.y1 - w.y0) * (w.z1 - w.z0)
           }
         }
+        for (const tr of b.transformables) {
+          if (tr.mat === m) {
+            wedgeCount++
+            wedgeAabbVoxels += (tr.x1 - tr.x0) * (tr.y1 - tr.y0) * (tr.z1 - tr.z0)
+          }
+        }
       }
       for (const e of b.emitters) {
         const ebId = b.resolveBlockId(e.block)
         if (ebId !== normTarget) continue
         const bounds = e.box ?? [e.at[0], e.at[1], e.at[2], e.at[0] + 1, e.at[1] + 1, e.at[2] + 1]
+        voxels += (bounds[3] - bounds[0]) * (bounds[4] - bounds[1]) * (bounds[5] - bounds[2])
+      }
+      for (const ih of b.itemHolders) {
+        const hbId = normalizeBlockId(ih.block ? b.resolveBlockId(ih.block) : 'minecraft:iron_block')
+        if (hbId !== normTarget) continue
+        const f = ih.frame
+        const bounds = ih.box ?? [f[0], f[1], f[2], f[0] + 1, f[1] + 1, f[2] + 1]
         voxels += (bounds[3] - bounds[0]) * (bounds[4] - bounds[1]) * (bounds[5] - bounds[2])
       }
       for (const c of b.children) visit(c.builder)
@@ -980,6 +1202,7 @@ export class LtBuilder {
     const maxW = Math.max(...trees.map(t => t.width))
     const maxL = Math.max(...trees.map(t => t.length))
     const wedgeSupport = new Uint8Array(maxW * maxL)
+    const extraBoxes: { b: LtBuilder, blockId: string, bounds: Box6, label: string }[] = []
     for (const t of trees) {
       for (const w of t.wedges) {
         if (w.y0 <= y - 1 && w.y1 >= y && isAllowed(t, w.mat)) {
@@ -987,6 +1210,43 @@ export class LtBuilder {
           for (let z = w.z0; z < w.z1; z++) {
             for (let x = w.x0; x < w.x1; x++) wedgeSupport[x + maxW * z] = 1
           }
+        }
+      }
+      for (const tr of t.transformables) {
+        if (tr.y1 === y && isAllowed(t, tr.mat) && isTransformableTopFlat(tr)) {
+          for (let z = tr.z0; z < tr.z1; z++) {
+            for (let x = tr.x0; x < tr.x1; x++) wedgeSupport[x + maxW * z] = 1
+          }
+        }
+      }
+      for (const e of t.emitters) {
+        const bounds: Box6 = e.box ?? [e.at[0], e.at[1], e.at[2], e.at[0] + 1, e.at[1] + 1, e.at[2] + 1]
+        const blockId = t.resolveBlockId(e.block)
+        extraBoxes.push({ b: t, blockId, bounds, label: `emitter "${e.name ?? e.block}"` })
+      }
+      for (const ih of t.itemHolders) {
+        const f = ih.frame
+        const bounds: Box6 = ih.box ?? [f[0], f[1], f[2], f[0] + 1, f[1] + 1, f[2] + 1]
+        const blockId = normalizeBlockId(ih.block ? t.resolveBlockId(ih.block) : 'minecraft:iron_block')
+        extraBoxes.push({ b: t, blockId, bounds, label: `item_holder "${ih.name ?? ih.item}"` })
+      }
+    }
+
+    const isAllowedBlockId = (blockId: string): boolean => {
+      if (allowedBlockIds) return allowedBlockIds.has(blockId)
+      if (allowedIds) {
+        for (const id of allowedIds) {
+          if (this.palette.get(id) === blockId) return true
+        }
+        return false
+      }
+      return true
+    }
+
+    for (const ex of extraBoxes) {
+      if (ex.bounds[1] <= y - 1 && ex.bounds[4] >= y && isAllowedBlockId(ex.blockId)) {
+        for (let z = ex.bounds[2]; z < ex.bounds[5]; z++) {
+          for (let x = ex.bounds[0]; x < ex.bounds[3]; x++) wedgeSupport[x + maxW * z] = 1
         }
       }
     }
@@ -1000,12 +1260,20 @@ export class LtBuilder {
       return false
     }
 
+    const describeBelow = (x: number, z: number): string => {
+      for (const t of trees) {
+        const m = t.get(x, y - 1, z)
+        if (m > 0) return t.palette.get(m) ?? String(m)
+      }
+      return 'empty'
+    }
+
     for (const t of trees) {
       for (let z = 0; z < t.length; z++) {
         for (let x = 0; x < t.width; x++) {
           if (t.get(x, y, z) === 0) continue
           if (!hasSolidBelow(x, z)) {
-            throw new Error(`Unsupported voxel at (${x},${y},${z}) — below material is ${this.get(x, y - 1, z)}`)
+            throw new Error(`Unsupported voxel at (${x},${y},${z}) — below on layer ${y - 1} is ${describeBelow(x, z)}`)
           }
         }
       }
@@ -1034,6 +1302,75 @@ export class LtBuilder {
           if (!anySupport) {
             throw new Error(`Floating wedge #${i} (${w.x0},${w.y0},${w.z0})-(${w.x1},${w.y1},${w.z1}) has no support on layer ${y - 1}`)
           }
+        }
+      }
+      for (let i = 0; i < t.transformables.length; i++) {
+        const tr = t.transformables[i]
+        if (tr.y0 !== y) continue
+        const fp = transformableBottomFootprint(tr)
+        if (!fp) {
+          throw new Error(`Floating shape ${tr.label} #${i} (${tr.x0},${tr.y0},${tr.z0})-(${tr.x1},${tr.y1},${tr.z1}) has no bottom contact at y=${y}`)
+        }
+        const xStart = fp.maxX > fp.minX ? fp.minX : Math.min(fp.minX, tr.x1 - 1)
+        const xEnd = fp.maxX > fp.minX ? fp.maxX : xStart + 1
+        const zStart = fp.maxZ > fp.minZ ? fp.minZ : Math.min(fp.minZ, tr.z1 - 1)
+        const zEnd = fp.maxZ > fp.minZ ? fp.maxZ : zStart + 1
+        let anySupport = false
+        for (let z = zStart; z < zEnd && !anySupport; z++) {
+          for (let x = xStart; x < xEnd; x++) {
+            if (hasSolidBelow(x, z)) {
+              anySupport = true
+              break
+            }
+          }
+        }
+        if (!anySupport) {
+          throw new Error(`Floating shape ${tr.label} #${i} (${tr.x0},${tr.y0},${tr.z0})-(${tr.x1},${tr.y1},${tr.z1}) has no support on layer ${y - 1}`)
+        }
+      }
+    }
+    for (const ex of extraBoxes) {
+      if (ex.bounds[1] !== y) continue
+      let anySupport = false
+      for (let z = ex.bounds[2]; z < ex.bounds[5] && !anySupport; z++) {
+        for (let x = ex.bounds[0]; x < ex.bounds[3]; x++) {
+          if (hasSolidBelow(x, z)) {
+            anySupport = true
+            break
+          }
+        }
+      }
+      if (!anySupport) {
+        throw new Error(`Floating ${ex.label} (${ex.bounds.join(',')}) has no support on layer ${y - 1}`)
+      }
+    }
+  }
+
+  validateShapes(): void {
+    for (let i = 0; i < this.transformables.length; i++) {
+      const a = this.transformables[i]
+      if (!this.palette.has(a.mat)) {
+        throw new Error(`Shape ${a.label} #${i} references unknown material ${a.mat}`)
+      }
+      for (let y = a.y0; y < a.y1; y++) {
+        for (let z = a.z0; z < a.z1; z++) {
+          for (let x = a.x0; x < a.x1; x++) {
+            if (this.get(x, y, z) !== 0) {
+              throw new Error(`Shape ${a.label} #${i} (${a.x0},${a.y0},${a.z0})-(${a.x1},${a.y1},${a.z1}) overlaps voxel at (${x},${y},${z})`)
+            }
+          }
+        }
+      }
+      for (let j = 0; j < this.wedges.length; j++) {
+        const w = this.wedges[j]
+        if (a.x0 < w.x1 && a.x1 > w.x0 && a.y0 < w.y1 && a.y1 > w.y0 && a.z0 < w.z1 && a.z1 > w.z0) {
+          throw new Error(`Shape ${a.label} #${i} overlaps wedge #${j}`)
+        }
+      }
+      for (let j = i + 1; j < this.transformables.length; j++) {
+        const b = this.transformables[j]
+        if (a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0 && a.z0 < b.z1 && a.z1 > b.z0) {
+          throw new Error(`Shape ${a.label} #${i} overlaps shape ${b.label} #${j}`)
         }
       }
     }
@@ -1065,6 +1402,7 @@ export class LtBuilder {
 
   private compileOwn(owner: string, ownerId: number): InternalCompileResult {
     this.validateWedges()
+    this.validateShapes()
 
     const g = this.grid
     const bxCount = Math.ceil(this.width / g)
@@ -1164,6 +1502,12 @@ export class LtBuilder {
       pushBox(w.mat, [w.x0, w.y0, w.z0, w.x1, w.y1, w.z1, w.sliceId])
     }
 
+    for (const tr of this.transformables) {
+      const vol = (tr.x1 - tr.x0) * (tr.y1 - tr.y0) * (tr.z1 - tr.z0)
+      wedgeAabbByMat.set(tr.mat, (wedgeAabbByMat.get(tr.mat) ?? 0) + vol)
+      pushBox(tr.mat, tr.bBox)
+    }
+
     const perBlockVol = g * g * g
     let minX = this.width
     let minY = this.height
@@ -1214,7 +1558,7 @@ export class LtBuilder {
     return {
       tilesSnbt      : `[${tileEntries.join(',')}]`,
       totalTiles,
-      totalWedges    : this.wedges.length,
+      totalWedges    : this.wedges.length + this.transformables.length,
       min            : [minX, minY, minZ],
       max            : [maxX, maxY, maxZ],
       perBlockCounts,
@@ -1315,6 +1659,26 @@ export class LtBuilder {
       addMats(er.materials)
       placedTiles.push(...er.placedTiles)
       rawChildrenSnbt.push(...er.rawChildrenSnbt)
+    }
+
+    for (let i = 0; i < this.itemHolders.length; i++) {
+      const hr = buildItemHolderChildSnbt(
+        this.itemHolders[i],
+        i,
+        this.width,
+        this.height,
+        this.length,
+        this.grid,
+        ref => this.resolveBlockId(ref),
+        ownerPath,
+        nextOwnerId
+      )
+      if (hr.totalTiles > 0) mergeBounds(hr.min, hr.max)
+      totalTiles += hr.totalTiles
+      mergeCounts(hr.perBlockCounts)
+      addMats(hr.materials)
+      placedTiles.push(...hr.placedTiles)
+      rawChildrenSnbt.push(...hr.rawChildrenSnbt)
     }
 
     return {

@@ -1,7 +1,11 @@
-import type { BoxTuple, BuildSnbtResult, EmitterDef, OnClickDef } from './lt-builder.ts'
+import type { BoxTuple, BuildSnbtResult, EmitterDef, ItemHolderDef, OnClickDef } from './lt-builder.ts'
+import type { TransformableShapeSpec } from './shapes.ts'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, resolve } from 'pathe'
 import { LtBuilder, normalizeBlockId, parseSliceId } from './lt-builder.ts'
+import { assertBox6, compileShapeSpec, isShapeSpec, parseFacingName, shapeSpecBounds } from './shapes.ts'
+
+export type SpecBoxEntry = BoxTuple<string> | TransformableShapeSpec<string>
 
 export interface LtSpecChecks {
   maxTiles?   : number
@@ -10,17 +14,18 @@ export interface LtSpecChecks {
 }
 
 export interface LtSpec {
-  grid?    : 1 | 2 | 4 | 8 | 16 | 32
-  name?    : string
-  extends? : string
-  palette? : Record<string, string>
-  boxes?   : BoxTuple<string>[]
-  mirrorX? : BoxTuple<string>[]
-  rot4?    : BoxTuple<string>[]
-  emitters?: EmitterDef[]
-  onClick? : OnClickDef
-  children?: LtSpec[]
-  checks?  : LtSpecChecks
+  grid?       : 1 | 2 | 4 | 8 | 16 | 32
+  name?       : string
+  extends?    : string
+  palette?    : Record<string, string>
+  boxes?      : SpecBoxEntry[]
+  mirrorX?    : SpecBoxEntry[]
+  rot4?       : SpecBoxEntry[]
+  emitters?   : EmitterDef[]
+  itemHolders?: ItemHolderDef[]
+  onClick?    : OnClickDef
+  children?   : LtSpec[]
+  checks?     : LtSpecChecks
 }
 
 export interface BuildFromSpecResult extends BuildSnbtResult {
@@ -29,7 +34,8 @@ export interface BuildFromSpecResult extends BuildSnbtResult {
   spec: LtSpec
 }
 
-const SPEC_KEYS = new Set(['grid', 'name', 'extends', 'palette', 'boxes', 'mirrorX', 'rot4', 'emitters', 'onClick', 'children', 'checks'])
+const SPEC_KEYS = new Set(['grid', 'name', 'extends', 'palette', 'boxes', 'mirrorX', 'rot4', 'emitters', 'itemHolders', 'onClick', 'children', 'checks'])
+const ITEM_HOLDER_KEYS = new Set(['item', 'meta', 'count', 'frame', 'box', 'block', 'facing', 'topRight', 'name'])
 const CHECKS_KEYS = new Set(['maxTiles', 'supportY', 'exactVolume'])
 const EMITTER_KEYS = new Set([
   'at',
@@ -74,6 +80,9 @@ function validateSpecShape(raw: unknown, ctx: string): LtSpec {
   const rec = assertAllowedKeys(raw, SPEC_KEYS, ctx)
   if (rec.grid !== undefined && (typeof rec.grid !== 'number' || ![1, 2, 4, 8, 16, 32].includes(rec.grid))) {
     throw new TypeError(`${ctx}.grid: expected one of 1, 2, 4, 8, 16, 32, got ${JSON.stringify(rec.grid)}`)
+  }
+  if (rec.name !== undefined && typeof rec.name !== 'string') {
+    throw new TypeError(`${ctx}.name: expected string`)
   }
   if (rec.extends !== undefined && (typeof rec.extends !== 'string' || !rec.extends.trim())) {
     throw new TypeError(`${ctx}.extends: expected non-empty string`)
@@ -131,6 +140,41 @@ function validateSpecShape(raw: unknown, ctx: string): LtSpec {
       }
     }
   }
+  if (rec.itemHolders !== undefined) {
+    if (!Array.isArray(rec.itemHolders)) throw new TypeError(`${ctx}.itemHolders: expected array`)
+    for (let i = 0; i < rec.itemHolders.length; i++) {
+      const ih = assertAllowedKeys(rec.itemHolders[i], ITEM_HOLDER_KEYS, `${ctx}.itemHolders[${i}]`)
+      if (typeof ih.item !== 'string' || !ih.item.includes(':')) {
+        throw new TypeError(`${ctx}.itemHolders[${i}].item: expected "modid:name" string`)
+      }
+      if (!Array.isArray(ih.frame) || ih.frame.length !== 6) {
+        throw new TypeError(`${ctx}.itemHolders[${i}].frame: expected [x0,y0,z0,x1,y1,z1]`)
+      }
+      assertBox6(ih.frame, `${ctx}.itemHolders[${i}].frame`)
+      if (ih.box !== undefined) {
+        assertBox6(ih.box, `${ctx}.itemHolders[${i}].box`)
+      }
+      if (ih.meta !== undefined && (typeof ih.meta !== 'number' || !Number.isInteger(ih.meta) || ih.meta < 0 || ih.meta > 32767)) {
+        throw new RangeError(`${ctx}.itemHolders[${i}].meta: expected integer in 0..32767`)
+      }
+      if (ih.count !== undefined && (typeof ih.count !== 'number' || !Number.isInteger(ih.count) || ih.count < 1 || ih.count > 127)) {
+        throw new RangeError(`${ctx}.itemHolders[${i}].count: expected integer in 1..127`)
+      }
+      if (ih.facing !== undefined) {
+        if (typeof ih.facing === 'number') {
+          if (!Number.isInteger(ih.facing) || ih.facing < 0 || ih.facing > 5) {
+            throw new RangeError(`${ctx}.itemHolders[${i}].facing: expected integer in 0..5`)
+          }
+        }
+        else {
+          parseFacingName(ih.facing, `${ctx}.itemHolders[${i}].facing`)
+        }
+      }
+      if (ih.topRight !== undefined && (!Array.isArray(ih.topRight) || ih.topRight.length !== 3)) {
+        throw new TypeError(`${ctx}.itemHolders[${i}].topRight: expected [x,y,z]`)
+      }
+    }
+  }
   if (rec.onClick !== undefined) {
     const oc = assertAllowedKeys(rec.onClick, ONCLICK_KEYS, `${ctx}.onClick`)
     if (oc.sound !== undefined && typeof oc.sound !== 'string') {
@@ -146,6 +190,37 @@ function validateSpecShape(raw: unknown, ctx: string): LtSpec {
   return rec
 }
 
+const SHAPE_ALLOWED_KEYS: Record<string, Set<string>> = {
+  inner_corner : new Set(['type', 'mat', 'box', 'corner', 'facing', 'second']),
+  outer_corner : new Set(['type', 'mat', 'box', 'corner', 'facing', 'second']),
+  pillar       : new Set(['type', 'mat', 'from', 'to', 'axis']),
+  wall         : new Set(['type', 'mat', 'direction', 'from', 'to']),
+  pyramid      : new Set(['type', 'mat', 'box', 'facing', 'inset']),
+  transformable: new Set(['type', 'mat', 'box', 'corners', 'flipped']),
+}
+
+function validateShapeEntry(entry: unknown, ctx: string): TransformableShapeSpec<string> {
+  const rec = entry as Record<string, unknown>
+  const shapeType = rec.type
+  if (typeof shapeType !== 'string' || !(shapeType in SHAPE_ALLOWED_KEYS)) {
+    throw new Error(`${ctx}.type: unknown shape type ${JSON.stringify(shapeType)} (expected: ${Object.keys(SHAPE_ALLOWED_KEYS).join(', ')})`)
+  }
+  assertAllowedKeys(rec, SHAPE_ALLOWED_KEYS[shapeType], ctx)
+  if (typeof rec.mat !== 'string' || !rec.mat) {
+    throw new TypeError(`${ctx}.mat: expected non-empty material string`)
+  }
+  const compiled = compileShapeSpec(entry as TransformableShapeSpec<string>)
+  const [x0, y0, z0] = compiled.box
+  if (x0 < 0 || y0 < 0 || z0 < 0) {
+    throw new RangeError(`${ctx}: negative coordinate in ${JSON.stringify(compiled.box)}`)
+  }
+  return entry as TransformableShapeSpec<string>
+}
+
+function validateSpecEntry(entry: unknown, ctx: string): SpecBoxEntry {
+  if (isShapeSpec(entry)) return validateShapeEntry(entry, ctx)
+  return validateBoxTuple(entry, ctx)
+}
 function validateBoxTuple(tuple: unknown, ctx: string): BoxTuple<string> {
   if (!Array.isArray(tuple) || (tuple.length !== 7 && tuple.length !== 8)) {
     throw new Error(`${ctx}: expected [mat, x0, y0, z0, x1, y1, z1, slice?], got ${JSON.stringify(tuple)}`)
@@ -214,16 +289,17 @@ function mergeSpecs(base: LtSpec, child: LtSpec): LtSpec {
     : undefined
 
   return {
-    grid    : child.grid ?? base.grid,
-    name    : child.name ?? base.name,
-    palette : base.palette || child.palette ? { ...base.palette, ...child.palette } : undefined,
-    boxes   : base.boxes || child.boxes ? [...base.boxes ?? [], ...child.boxes ?? []] : undefined,
-    mirrorX : base.mirrorX || child.mirrorX ? [...base.mirrorX ?? [], ...child.mirrorX ?? []] : undefined,
-    rot4    : base.rot4 || child.rot4 ? [...base.rot4 ?? [], ...child.rot4 ?? []] : undefined,
-    emitters: child.emitters !== undefined ? child.emitters : base.emitters,
-    onClick : child.onClick !== undefined ? child.onClick : base.onClick,
-    children: base.children || child.children ? mergeChildren(base.children, child.children) : undefined,
-    checks  : mergedChecks,
+    grid       : child.grid ?? base.grid,
+    name       : child.name ?? base.name,
+    palette    : base.palette || child.palette ? { ...base.palette, ...child.palette } : undefined,
+    boxes      : base.boxes || child.boxes ? [...base.boxes ?? [], ...child.boxes ?? []] : undefined,
+    mirrorX    : base.mirrorX || child.mirrorX ? [...base.mirrorX ?? [], ...child.mirrorX ?? []] : undefined,
+    rot4       : base.rot4 || child.rot4 ? [...base.rot4 ?? [], ...child.rot4 ?? []] : undefined,
+    emitters   : child.emitters !== undefined ? child.emitters : base.emitters,
+    itemHolders: child.itemHolders !== undefined ? child.itemHolders : base.itemHolders,
+    onClick    : child.onClick !== undefined ? child.onClick : base.onClick,
+    children   : base.children || child.children ? mergeChildren(base.children, child.children) : undefined,
+    checks     : mergedChecks,
   }
 }
 
@@ -287,8 +363,14 @@ function computeCanvasSize(spec: LtSpec, grid: number): [number, number, number]
     if (s.rot4 && s.rot4.length > 0) hasRot4 = true
     for (const [label, group] of [['boxes', s.boxes ?? []], ['mirrorX', s.mirrorX ?? []], ['rot4', s.rot4 ?? []]] as const) {
       for (let i = 0; i < group.length; i++) {
-        const validated = validateBoxTuple(group[i], `${ctx}.${label}[${i}]`)
-        updateMax(validated[4], validated[5], validated[6])
+        const entry = validateSpecEntry(group[i], `${ctx}.${label}[${i}]`)
+        if (isShapeSpec(entry)) {
+          const b = shapeSpecBounds(entry)
+          updateMax(b[3], b[4], b[5])
+        }
+        else {
+          updateMax(entry[4], entry[5], entry[6])
+        }
       }
     }
     for (let i = 0; i < (s.emitters?.length ?? 0); i++) {
@@ -314,6 +396,23 @@ function computeCanvasSize(spec: LtSpec, grid: number): [number, number, number]
           }
         }
         updateMax(e.at[0] + 1, e.at[1] + 1, e.at[2] + 1)
+      }
+    }
+    for (let i = 0; i < (s.itemHolders?.length ?? 0); i++) {
+      const ih = s.itemHolders![i]
+      for (const [j, n] of ih.frame.entries()) {
+        if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) {
+          throw new RangeError(`${ctx}.itemHolders[${i}].frame[${j}]: must be non-negative integer`)
+        }
+      }
+      updateMax(ih.frame[3], ih.frame[4], ih.frame[5])
+      if (ih.box) {
+        for (const [j, n] of ih.box.entries()) {
+          if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) {
+            throw new RangeError(`${ctx}.itemHolders[${i}].box[${j}]: must be non-negative integer`)
+          }
+        }
+        updateMax(ih.box[3], ih.box[4], ih.box[5])
       }
     }
     for (let i = 0; i < (s.children?.length ?? 0); i++) scanRaw(s.children![i], `${ctx}.children[${i}]`)
@@ -359,17 +458,26 @@ function populateBuilder(
   const b = new LtBuilder(width, height, length, grid, palette)
 
   for (const t of spec.boxes ?? []) {
-    const [mat, x0, y0, z0, x1, y1, z1, slice] = validateBoxTuple(t, spec.name ?? 'spec')
-    b.box(mat, x0, y0, z0, x1, y1, z1, slice)
+    const entry = validateSpecEntry(t, spec.name ?? 'spec')
+    if (isShapeSpec(entry)) {
+      b.addTransformable(entry)
+    }
+    else {
+      const [mat, x0, y0, z0, x1, y1, z1, slice] = entry
+      b.box(mat, x0, y0, z0, x1, y1, z1, slice)
+    }
   }
   if (spec.mirrorX && spec.mirrorX.length > 0) {
-    b.mirrorX(spec.mirrorX.map(t => validateBoxTuple(t, spec.name ?? 'spec')))
+    b.mirrorX(spec.mirrorX.map(t => validateSpecEntry(t, spec.name ?? 'spec')))
   }
   if (spec.rot4 && spec.rot4.length > 0) {
-    b.rot4(spec.rot4.map(t => validateBoxTuple(t, spec.name ?? 'spec')))
+    b.rot4(spec.rot4.map(t => validateSpecEntry(t, spec.name ?? 'spec')))
   }
   for (const e of spec.emitters ?? []) {
     b.addEmitter(e)
+  }
+  for (const ih of spec.itemHolders ?? []) {
+    b.addItemHolder(ih)
   }
   if (spec.onClick) {
     b.setOnClick(spec.onClick)
@@ -436,7 +544,7 @@ export function buildFromSpec(
         continue
       }
       if (mat.wedgeAabbVoxels > 0) {
-        throw new Error(`Material ${matRef} (${targetBlockId}) uses sloped wedges (forbidden for exact dissolve accounting)`)
+        throw new Error(`Material ${matRef} (${targetBlockId}) uses sloped wedges or transformable shapes (forbidden for exact dissolve accounting)`)
       }
       if (mat.totalDissolveVoxels !== expected) {
         throw new Error(`Material ${matRef} (${targetBlockId}) volume ${mat.totalDissolveVoxels} != expected ${expected}`)
